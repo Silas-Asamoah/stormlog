@@ -563,28 +563,35 @@ class InferenceProfiler:
                 # Ctrl+C asyncio.run has cancelled them too, and a bare
                 # await would raise here and skip the rest of this block.
                 stop_sampling.set()
-                await _wait_for(sample_task)
                 try:
+                    await _wait_for(sample_task)
                     # The one optional step of the shutdown: a cancel that
                     # lands in this wait must not skip the steps after it.
                     if completed:
                         await self._wait_for_late_spans()
+                except BaseException:
+                    completed = False
+                    raise
                 finally:
                     stop_spans.set()
-                    await _wait_for(span_task)
-                    self._stop_span_receiver(writer)
                     try:
-                        # Before the capability records, so the export's
-                        # counts in them are final; synchronous, so a
-                        # cancellation cannot skip it, and an interrupt
-                        # inside it still finishes it.
-                        self._offer_capture_span(completed)
-                        self._close_export(completed)
+                        await _wait_for(span_task)
                     finally:
-                        # Written on the way out of an interrupted run too,
-                        # so the artifact says what the engine exposed
-                        # before it says why the run stopped.
-                        self._write_capabilities(writer)
+                        try:
+                            self._stop_span_receiver(writer)
+                        finally:
+                            try:
+                                # Before the capability records, so the export's
+                                # counts in them are final; synchronous, so a
+                                # cancellation cannot skip it, and an interrupt
+                                # inside it still finishes it.
+                                self._offer_capture_span(completed)
+                                self._close_export(completed)
+                            finally:
+                                # Written on the way out of an interrupted run too,
+                                # so the artifact says what the engine exposed
+                                # before it says why the run stopped.
+                                self._write_capabilities(writer)
             # A Ctrl+C whose KeyboardInterrupt was lost ends the run here.
             self._ctrl_c.check()
 

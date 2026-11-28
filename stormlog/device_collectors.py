@@ -2,11 +2,48 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Union
 
+import psutil
 import torch
+
+
+def _detect_physical_unified_memory_bytes() -> Optional[int]:
+    """Return physical system/unified memory size in bytes when detectable."""
+    try:
+        total = int(psutil.virtual_memory().total)
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        total = int(page_size) * int(phys_pages)
+        if total > 0:
+            return total
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            total = int(proc.stdout.strip())
+            if total > 0:
+                return total
+        except Exception:
+            pass
+    return None
 
 
 @dataclass(frozen=True)
@@ -346,14 +383,26 @@ class CudaDeviceCollector(DeviceMemoryCollector):
         partial_fields: list[str] = []
         errors: dict[str, str] = {}
 
-        try:
-            total = int(torch.cuda.get_device_properties(self.device).total_memory)
-            free = max(total - used, 0)
-        except Exception as exc:
-            message = str(exc)
-            partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-            errors["device_total_bytes"] = message
-            errors["device_free_bytes"] = message
+        mem_info_resolved = False
+        if hasattr(torch.cuda, "mem_get_info"):
+            try:
+                raw_free, raw_total = torch.cuda.mem_get_info(device_index)
+                total = int(raw_total)
+                free = max(int(raw_free), 0)
+                used = max(total - free, 0)
+                mem_info_resolved = True
+            except Exception:
+                mem_info_resolved = False
+
+        if not mem_info_resolved:
+            try:
+                total = int(torch.cuda.get_device_properties(self.device).total_memory)
+                free = max(total - used, 0)
+            except Exception as exc:
+                message = str(exc)
+                partial_fields.extend(["device_total_bytes", "device_free_bytes"])
+                errors["device_total_bytes"] = message
+                errors["device_free_bytes"] = message
 
         try:
             stats = torch.cuda.memory_stats(self.device)
@@ -464,19 +513,36 @@ class MPSDeviceCollector(DeviceMemoryCollector):
         total: Optional[int] = None
         partial_fields: list[str] = []
         errors: dict[str, str] = {}
+
+        # Apple Silicon unified memory permits MPS/MLX allocations above
+        # torch.mps.recommended_max_memory() (a soft working-set hint), so
+        # validate against physical unified memory when available.
+        physical_total = _detect_physical_unified_memory_bytes()
+        recommended_total: Optional[int] = None
         if hasattr(torch_mps, "recommended_max_memory"):
             try:
-                # MPS does not expose a strict physical-total API here; this is the
-                # best runtime approximation currently available from torch.
-                raw_total = int(torch_mps.recommended_max_memory())
-                total = raw_total if raw_total > 0 else None
-                if total is None:
-                    partial_fields.extend(["device_total_bytes", "device_free_bytes"])
+                raw_recommended = int(torch_mps.recommended_max_memory())
+                if raw_recommended > 0:
+                    recommended_total = raw_recommended
             except Exception as exc:
-                message = str(exc)
+                if physical_total is None:
+                    message = str(exc)
+                    partial_fields.extend(["device_total_bytes", "device_free_bytes"])
+                    errors["device_total_bytes"] = message
+                    errors["device_free_bytes"] = message
+
+        if physical_total is not None:
+            total = (
+                max(physical_total, recommended_total)
+                if recommended_total is not None
+                else physical_total
+            )
+        elif recommended_total is not None and used <= recommended_total:
+            total = recommended_total
+        else:
+            if "device_total_bytes" not in partial_fields:
                 partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-                errors["device_total_bytes"] = message
-                errors["device_free_bytes"] = message
+
         free = max(total - used, 0) if total is not None else None
 
         return DeviceMemorySampleResult(
@@ -497,7 +563,9 @@ class MPSDeviceCollector(DeviceMemoryCollector):
     def capabilities(self) -> DeviceMemoryCapabilities:
         import torch.mps as torch_mps
 
-        supports_total = hasattr(torch_mps, "recommended_max_memory")
+        supports_total = _detect_physical_unified_memory_bytes() is not None or hasattr(
+            torch_mps, "recommended_max_memory"
+        )
         return DeviceMemoryCapabilities(
             backend=self.name(),
             telemetry_collector=self.telemetry_collector,
