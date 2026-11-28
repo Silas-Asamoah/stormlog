@@ -405,79 +405,65 @@ class CPUMemoryTracker:
             if session_generation is None
             else session_generation
         )
-        is_stopped = getattr(active_stop_event, "is_set", None)
-
-        def _is_stale() -> bool:
-            return (
-                callable(is_stopped) and bool(is_stopped())
-            ) or generation != self._session_generation
-
-        if _is_stale():
-            return
-
         last_rss = self._current_rss()
 
         while not active_stop_event.wait(self.sampling_interval):
-            if _is_stale():
-                break
             try:
                 current_rss = self._current_rss()
             except Exception as exc:
                 logger.debug("Error sampling RSS in tracking loop: %s", exc)
                 continue
 
-            if _is_stale():
-                break
+            self._record_sample(current_rss, last_rss, generation)
+            if generation != self._session_generation:
+                return
+            last_rss = current_rss
+            self._flush_telemetry_sink()
 
-            change = current_rss - last_rss
-            is_new_peak = False
-            with self._events_lock:
-                if _is_stale():
-                    break
-                self.stats["total_events"] += 1
-                if current_rss > self.stats["peak_memory"]:
-                    self.stats["peak_memory"] = current_rss
-                    is_new_peak = True
+    def _record_sample(self, current_rss: int, last_rss: int, generation: int) -> None:
+        change = current_rss - last_rss
+        is_new_peak = False
+        with self._events_lock:
+            if generation != self._session_generation:
+                return
+            self.stats["total_events"] += 1
+            if current_rss > self.stats["peak_memory"]:
+                self.stats["peak_memory"] = current_rss
+                is_new_peak = True
 
-            if is_new_peak:
-                self._add_event(
-                    "peak",
-                    change,
-                    f"New CPU peak RSS: {self._format_bytes(current_rss)}",
-                    rss=current_rss,
-                    session_generation=generation,
-                )
-
-            if change > 0:
-                self._add_event(
-                    "allocation",
-                    change,
-                    f"RSS increased by {self._format_bytes(change)}",
-                    rss=current_rss,
-                    session_generation=generation,
-                )
-            elif change < 0:
-                self._add_event(
-                    "deallocation",
-                    change,
-                    f"RSS decreased by {self._format_bytes(abs(change))}",
-                    rss=current_rss,
-                    session_generation=generation,
-                )
-
+        if is_new_peak:
             self._add_event(
-                "sample",
-                0,
-                "Collected CPU telemetry sample.",
+                "peak",
+                change,
+                f"New CPU peak RSS: {self._format_bytes(current_rss)}",
                 rss=current_rss,
                 session_generation=generation,
             )
 
-            if _is_stale():
-                break
+        if change > 0:
+            self._add_event(
+                "allocation",
+                change,
+                f"RSS increased by {self._format_bytes(change)}",
+                rss=current_rss,
+                session_generation=generation,
+            )
+        elif change < 0:
+            self._add_event(
+                "deallocation",
+                change,
+                f"RSS decreased by {self._format_bytes(abs(change))}",
+                rss=current_rss,
+                session_generation=generation,
+            )
 
-            last_rss = current_rss
-            self._flush_telemetry_sink()
+        self._add_event(
+            "sample",
+            0,
+            "Collected CPU telemetry sample.",
+            rss=current_rss,
+            session_generation=generation,
+        )
 
     def _add_event(
         self,

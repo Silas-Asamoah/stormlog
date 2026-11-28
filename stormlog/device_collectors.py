@@ -510,39 +510,24 @@ class MPSDeviceCollector(DeviceMemoryCollector):
 
         used = max(allocated, reserved)
 
-        total: Optional[int] = None
-        partial_fields: list[str] = []
-        errors: dict[str, str] = {}
-
-        # Apple Silicon unified memory permits MPS/MLX allocations above
-        # torch.mps.recommended_max_memory() (a soft working-set hint), so
-        # validate against physical unified memory when available.
         physical_total = _detect_physical_unified_memory_bytes()
-        recommended_total: Optional[int] = None
-        if hasattr(torch_mps, "recommended_max_memory"):
-            try:
-                raw_recommended = int(torch_mps.recommended_max_memory())
-                if raw_recommended > 0:
-                    recommended_total = raw_recommended
-            except Exception as exc:
-                if physical_total is None:
-                    message = str(exc)
-                    partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-                    errors["device_total_bytes"] = message
-                    errors["device_free_bytes"] = message
+        recommended_total = 0
+        capacity_fields = ("device_total_bytes", "device_free_bytes")
+        errors: dict[str, str] = {}
+        try:
+            recommendation = getattr(torch_mps, "recommended_max_memory", None)
+            if recommendation is not None:
+                recommended_total = int(recommendation())
+        except Exception as exc:
+            if physical_total is None:
+                errors = dict.fromkeys(capacity_fields, str(exc))
 
+        # The MPS recommendation is a soft working-set limit and usage can exceed it.
+        total = physical_total
         if physical_total is not None:
-            total = (
-                max(physical_total, recommended_total)
-                if recommended_total is not None
-                else physical_total
-            )
-        elif recommended_total is not None and used <= recommended_total:
+            total = max(physical_total, recommended_total)
+        elif recommended_total > 0 and recommended_total >= used:
             total = recommended_total
-        else:
-            if "device_total_bytes" not in partial_fields:
-                partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-
         free = max(total - used, 0) if total is not None else None
 
         return DeviceMemorySampleResult(
@@ -556,7 +541,7 @@ class MPSDeviceCollector(DeviceMemoryCollector):
                 inactive_bytes=None,
                 device_id=0,
             ),
-            partial_fields=tuple(dict.fromkeys(partial_fields)),
+            partial_fields=capacity_fields if total is None else (),
             errors=errors,
         )
 

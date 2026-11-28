@@ -249,33 +249,26 @@ class GPUMemoryProfiler:
             torch.cuda.synchronize(self.device)
 
         stats = torch.cuda.memory_stats(self.device)
-        allocated_memory = (
-            int(stats["allocated_bytes.all.current"])
-            if "allocated_bytes.all.current" in stats
-            else int(torch.cuda.memory_allocated(self.device))
-        )
-        reserved_memory = (
-            int(stats["reserved_bytes.all.current"])
-            if "reserved_bytes.all.current" in stats
-            else int(torch.cuda.memory_reserved(self.device))
-        )
-        max_memory_allocated = (
-            int(stats["allocated_bytes.all.peak"])
-            if "allocated_bytes.all.peak" in stats
-            else int(torch.cuda.max_memory_allocated(self.device))
-        )
-        max_memory_reserved = (
-            int(stats["reserved_bytes.all.peak"])
-            if "reserved_bytes.all.peak" in stats
-            else int(torch.cuda.max_memory_reserved(self.device))
-        )
+
+        def counter(key: str, fallback: Callable[[torch.device], int]) -> int:
+            if key in stats:
+                return int(stats[key])
+            return int(fallback(self.device))
 
         snapshot = MemorySnapshot(
             timestamp=time.time(),
-            allocated_memory=allocated_memory,
-            reserved_memory=reserved_memory,
-            max_memory_allocated=max_memory_allocated,
-            max_memory_reserved=max_memory_reserved,
+            allocated_memory=counter(
+                "allocated_bytes.all.current", torch.cuda.memory_allocated
+            ),
+            reserved_memory=counter(
+                "reserved_bytes.all.current", torch.cuda.memory_reserved
+            ),
+            max_memory_allocated=counter(
+                "allocated_bytes.all.peak", torch.cuda.max_memory_allocated
+            ),
+            max_memory_reserved=counter(
+                "reserved_bytes.all.peak", torch.cuda.max_memory_reserved
+            ),
             active_memory=int(stats.get("active_bytes.all.current", 0)),
             inactive_memory=int(stats.get("inactive_split_bytes.all.current", 0)),
             cpu_memory=psutil.virtual_memory().used if self.track_cpu_memory else 0,
