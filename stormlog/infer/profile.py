@@ -375,7 +375,7 @@ class InferenceProfiler:
                 try:
                     return asyncio.run(self._run_async())
                 except asyncio.CancelledError:
-                    self._ctrl_c.check()  # the watch's cancel: a Ctrl+C
+                    self._ctrl_c.check()  # async_mode's cancel: a Ctrl+C
                     raise
         finally:
             self.request_executor.shutdown(wait=True, cancel_futures=True)
@@ -410,30 +410,34 @@ class InferenceProfiler:
 
     async def _run_async(self) -> dict[str, Any]:
         output_path = Path(self.config.output_path)
-        # Before the artifact is opened: a server still collecting its
-        # environment is not measured, and no artifact says otherwise.
-        self._before_probe = await asyncio.to_thread(self.prober, BEFORE)
-        if self._before_probe.incomplete:
-            answer = self._before_probe.answers[SERVER_INFO]
-            raise InferInputError(
-                f"the server's /server_info gave no answer ({answer.status}, "
-                f"deadline {SERVER_INFO_DEADLINE_SECONDS:g} s), so vLLM's "
-                "environment collector (pip, nvidia-smi) may still be running in "
-                "it; restart the server before profiling, or pass --server-probe basic"
-            )
-        try:
-            await self._capture(output_path)
-            await self._import_server_evidence(output_path)
-            self._ctrl_c.check()
-        except BaseException as exc:
-            # A crash or Ctrl+C still ends the artifact with a session record,
-            # once this run has opened it; an older file at the path is left be.
-            # The import of the server's evidence is covered too.
-            if self._opened_artifact:
-                self._write_terminal_session(
-                    output_path=output_path, report=None, status=_stop_status(exc)
+        with self._ctrl_c.async_mode():
+            # Before the artifact is opened: a server still collecting its
+            # environment is not measured, and no artifact says otherwise.
+            self._before_probe = await asyncio.to_thread(self.prober, BEFORE)
+            if self._before_probe.incomplete:
+                answer = self._before_probe.answers[SERVER_INFO]
+                raise InferInputError(
+                    f"the server's /server_info gave no answer ({answer.status}, "
+                    f"deadline {SERVER_INFO_DEADLINE_SECONDS:g} s), so vLLM's "
+                    "environment collector (pip, nvidia-smi) may still be running in "
+                    "it; restart the server before profiling, or pass --server-probe basic"
                 )
-            raise
+            try:
+                await self._capture(output_path)
+                await self._import_server_evidence(output_path)
+                self._ctrl_c.check()
+            except BaseException as exc:
+                # A crash or Ctrl+C still ends the artifact with a session record,
+                # once this run has opened it; an older file at the path is left be.
+                # The import of the server's evidence is covered too.
+                if self._opened_artifact:
+                    with self._ctrl_c.sync_mode():
+                        self._write_terminal_session(
+                            output_path=output_path,
+                            report=None,
+                            status=_stop_status(exc),
+                        )
+                raise
         try:
             report = analyze_inference_events(output_path)
         except Exception:
@@ -548,7 +552,6 @@ class InferenceProfiler:
             span_task = asyncio.create_task(
                 self._drain_spans_loop(writer=writer, stop_event=stop_spans)
             )
-            ctrl_c_task = self._ctrl_c.start_watch()
             completed = False
             try:
                 for case in self.config.cases():
@@ -556,9 +559,6 @@ class InferenceProfiler:
                 await self._probe_after(writer)
                 completed = True
             finally:
-                # Before any await: the shutdown below is not to be cut short
-                # by the watch, which stands in only for a lost Ctrl+C.
-                ctrl_c_task.cancel()
                 # The helpers are waited for, never awaited: under a real
                 # Ctrl+C asyncio.run has cancelled them too, and a bare
                 # await would raise here and skip the rest of this block.
@@ -573,18 +573,19 @@ class InferenceProfiler:
                     stop_spans.set()
                     await _wait_for(span_task)
                     self._stop_span_receiver(writer)
-                    try:
-                        # Before the capability records, so the export's
-                        # counts in them are final; synchronous, so a
-                        # cancellation cannot skip it, and an interrupt
-                        # inside it still finishes it.
-                        self._offer_capture_span(completed)
-                        self._close_export(completed)
-                    finally:
-                        # Written on the way out of an interrupted run too,
-                        # so the artifact says what the engine exposed
-                        # before it says why the run stopped.
-                        self._write_capabilities(writer)
+                    with self._ctrl_c.sync_mode():
+                        try:
+                            # Before the capability records, so the export's
+                            # counts in them are final; synchronous, so a
+                            # cancellation cannot skip it, and an interrupt
+                            # inside it still finishes it.
+                            self._offer_capture_span(completed)
+                            self._close_export(completed)
+                        finally:
+                            # Written on the way out of an interrupted run too,
+                            # so the artifact says what the engine exposed
+                            # before it says why the run stopped.
+                            self._write_capabilities(writer)
             # A Ctrl+C whose KeyboardInterrupt was lost ends the run here.
             self._ctrl_c.check()
 
@@ -1708,56 +1709,115 @@ async def _wait_for(task: asyncio.Task[Any], timeout: float | None = None) -> bo
 class _CtrlC:
     """Whether a Ctrl+C reached the run, even if its KeyboardInterrupt did not.
 
-    Python runs a signal handler at the next bytecode, which can be in a
-    weakref callback or a ``__del__`` run by the garbage collector. An
-    exception raised there is printed and dropped, so the run would go on
-    as if the key was never pressed. The handler records the press before
-    it raises, and the run stops on the record where it can.
-    """
+    While async event-loop work runs (``async_mode``), the first SIGINT records
+    the press and schedules cancellation of the main task via
+    ``loop.call_soon_threadsafe`` instead of raising ``KeyboardInterrupt``
+    synchronously into ``BaseEventLoop._run_once`` (which on Python 3.13+ can
+    drop a popped ``Handle(Task.__step)`` and hang ``Runner.close``). A second
+    SIGINT while in async mode raises ``KeyboardInterrupt`` immediately.
 
-    # How often the capture looks for a press whose interrupt was lost.
-    WATCH_SECONDS = 0.1
+    During synchronous work (outside ``async_mode`` or inside ``sync_mode``),
+    the handler records ``pressed = True`` and raises ``KeyboardInterrupt`` at
+    once. If Python drops that exception in a weakref callback or ``__del__``,
+    ``check()`` still ends the run.
+    """
 
     def __init__(self) -> None:
         self.pressed = False
+        self._installed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._main_task: asyncio.Task[Any] | None = None
+        self._async_presses = 0
+        self._cancelled_task = False
 
     def handler(self, _signum: int, _frame: FrameType | None) -> None:
         self.pressed = True
+        loop = self._loop
+        task = self._main_task
+        if loop is not None and task is not None and not task.done():
+            self._async_presses += 1
+            if self._async_presses == 1:
+                if not self._cancelled_task:
+                    self._cancelled_task = True
+                    try:
+                        loop.call_soon_threadsafe(self._cancel_main_task, task)
+                    except RuntimeError:
+                        raise KeyboardInterrupt
+                return
         raise KeyboardInterrupt
+
+    @staticmethod
+    def _cancel_main_task(task: asyncio.Task[Any]) -> None:
+        if not task.done():
+            task.cancel()
 
     def check(self) -> None:
         """Raise the KeyboardInterrupt of a press that was lost."""
         if self.pressed:
             raise KeyboardInterrupt
 
-    def start_watch(self) -> asyncio.Task[None]:
-        """Watch, from now on, on behalf of the task that calls this."""
+    @contextmanager
+    def async_mode(self) -> Iterator[None]:
+        """Cancel the running task on the first SIGINT and wire wakeup_fd."""
+        loop = asyncio.get_running_loop()
         task = asyncio.current_task()
-        assert task is not None
-        return asyncio.create_task(self.watch(task))
+        prior_fd: int | None = None
+        try:
+            self._loop = loop
+            self._main_task = task
+            self._async_presses = 0
+            self._cancelled_task = False
+            if (
+                self._installed
+                and threading.current_thread() is threading.main_thread()
+            ):
+                csock = getattr(loop, "_csock", None)
+                if csock is not None:
+                    try:
+                        fd = csock.fileno()
+                        if fd >= 0:
+                            prior_fd = signal.set_wakeup_fd(
+                                fd, warn_on_full_buffer=False
+                            )
+                    except (AttributeError, ValueError, OSError):
+                        prior_fd = None
+            self.check()
+            yield
+        finally:
+            self._loop = None
+            self._main_task = None
+            if prior_fd is not None:
+                try:
+                    signal.set_wakeup_fd(prior_fd)
+                except (ValueError, OSError):
+                    pass
 
-    async def watch(self, task: asyncio.Task[Any]) -> None:
-        """Cancel ``task`` once a press is seen, as asyncio's own handler would.
-
-        ``run`` turns the cancellation back into the KeyboardInterrupt.
-        """
-        while not self.pressed:
-            await asyncio.sleep(self.WATCH_SECONDS)
-        task.cancel()
+    @contextmanager
+    def sync_mode(self) -> Iterator[None]:
+        """Suspend async cancellation so SIGINT raises KeyboardInterrupt at once."""
+        prev_loop = self._loop
+        prev_task = self._main_task
+        self._loop = None
+        self._main_task = None
+        try:
+            yield
+        finally:
+            if not self.pressed:
+                self._loop = prev_loop
+                self._main_task = prev_task
 
 
 @contextmanager
 def _ctrl_c_raises(ctrl_c: _CtrlC) -> Iterator[None]:
-    """Keep Ctrl+C a KeyboardInterrupt where it lands, on every Python.
+    """Install ``ctrl_c.handler`` across ``asyncio.run`` on every Python.
 
-    From 3.11, asyncio.run swaps the default SIGINT handler for one that
-    cancels the main task, and a cancel only lands at the next await. The
-    run's last steps (the export's close, the capability records) are
-    synchronous, so a Ctrl+C there would wait out the close's deadline and
-    leave the run recorded as completed. asyncio.run keeps any other
-    handler, so this one, which raises as the default does, keeps 3.10's
-    behaviour, and records the press in ``ctrl_c`` first. Off the main
-    thread, or under another handler, it does nothing.
+    ``asyncio.run`` installs its own SIGINT handler only when SIGINT is still
+    ``signal.default_int_handler``. Installing ``ctrl_c.handler`` lets the run
+    cancel the main task cleanly during async awaits (``async_mode``), raise
+    ``KeyboardInterrupt`` immediately during synchronous shutdown steps
+    (``sync_mode`` and outside ``async_mode``), and record every press in
+    ``ctrl_c.pressed``. Off the main thread, or under another handler, it does
+    nothing.
     """
     if (
         threading.current_thread() is not threading.main_thread()
@@ -1766,9 +1826,11 @@ def _ctrl_c_raises(ctrl_c: _CtrlC) -> Iterator[None]:
         yield
         return
     signal.signal(signal.SIGINT, ctrl_c.handler)
+    ctrl_c._installed = True
     try:
         yield
     finally:
+        ctrl_c._installed = False
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 

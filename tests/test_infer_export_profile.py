@@ -1,7 +1,9 @@
 """Prometheus export from a real ``infer profile`` run against a fake server."""
 
 import asyncio
+import collections
 import json
+import os
 import signal
 import socket
 import sys
@@ -247,6 +249,14 @@ def test_ctrl_c_still_freezes_and_records_final_counts(
     assert sum(exposition.matching("stormlog_infer_requests_total")) == len(sent)
 
 
+def _send_sigint_to_main(main_ident: int | None) -> None:
+    """Deliver SIGINT to the main thread, as a terminal's Ctrl+C does."""
+    if hasattr(signal, "pthread_kill") and main_ident is not None:
+        signal.pthread_kill(main_ident, signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 def _press_ctrl_c_after(monkeypatch: pytest.MonkeyPatch, records: int) -> None:
     """Ctrl+C once the exporter has applied ``records`` records.
 
@@ -254,6 +264,7 @@ def _press_ctrl_c_after(monkeypatch: pytest.MonkeyPatch, records: int) -> None:
     started; a timer could fire before either on a loaded machine.
     """
     real_apply = ProfileMetrics.apply
+    main_ident = threading.main_thread().ident
     applied = 0
 
     def apply_then_press(self: ProfileMetrics, envelope: Any) -> None:
@@ -261,7 +272,7 @@ def _press_ctrl_c_after(monkeypatch: pytest.MonkeyPatch, records: int) -> None:
         real_apply(self, envelope)
         applied += 1
         if applied == records:
-            signal.raise_signal(signal.SIGINT)
+            _send_sigint_to_main(main_ident)
 
     monkeypatch.setattr(ProfileMetrics, "apply", apply_then_press)
 
@@ -347,13 +358,13 @@ def test_a_ctrl_c_ends_a_lingering_run_within_the_close_deadline(
     assert summary["dropped"]["shutdown"] > 0  # it was behind when it stopped
 
 
-def test_a_ctrl_c_lost_in_a_finalizer_still_ends_the_run(
+def test_a_ctrl_c_in_a_finalizer_during_capture_still_ends_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Python runs the Ctrl+C handler at the next bytecode, which can be in a
-    # weakref callback; the KeyboardInterrupt raised there is printed and
-    # dropped. The press must still end the run as interrupted, with the
-    # interrupted close's deadline and no linger.
+    # During async capture, the first SIGINT cancels the main task cleanly
+    # rather than raising KeyboardInterrupt inside a weakref callback. No
+    # unraisable KeyboardInterrupt occurs, and the run still stops early with
+    # the interrupted close's deadline and no linger.
     lost: list[Any] = []
     others = sys.unraisablehook
 
@@ -384,7 +395,7 @@ def test_a_ctrl_c_lost_in_a_finalizer_still_ends_the_run(
 
             dropped = Dropped()
             ref = weakref.ref(dropped, lambda _: signal.raise_signal(signal.SIGINT))
-            del dropped  # the callback runs here, and its interrupt is lost
+            del dropped  # the callback runs here; async_mode schedules cancellation
             assert ref() is None
 
     monkeypatch.setattr(JsonlEventWriter, "append", append_then_press_in_a_callback)
@@ -418,13 +429,173 @@ def test_a_ctrl_c_lost_in_a_finalizer_still_ends_the_run(
         with pytest.raises(KeyboardInterrupt):
             InferenceProfiler(config).run()
         assert time.perf_counter() - started < 8  # no 10 s linger
-    assert lost == [KeyboardInterrupt]  # the press really was dropped
+    assert lost == []
     assert closes and closes[0] < 3.5
     records = _records(output)
     assert records[-1]["event_type"] == "infer.session"
     assert records[-1]["status"] == "interrupted"
     sent = [r for r in records if r["event_type"] == "infer.request"]
     assert len(sent) < 5000
+
+
+def test_a_ctrl_c_lost_in_a_finalizer_still_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # During the synchronous close phase, ctrl_c.handler raises
+    # KeyboardInterrupt immediately; if it lands in a weakref callback, Python
+    # drops it into sys.unraisablehook. The recorded press must still end the
+    # run as interrupted, skip the linger, and raise KeyboardInterrupt via
+    # self._ctrl_c.check().
+    lost: list[Any] = []
+    others = sys.unraisablehook
+
+    def keep_the_lost_press(unraisable: Any) -> None:
+        if unraisable.exc_type is KeyboardInterrupt:
+            lost.append(unraisable.exc_type)
+        else:
+            others(unraisable)
+
+    monkeypatch.setattr(sys, "unraisablehook", keep_the_lost_press)
+    real_close = ExportPipeline.close
+    fired = False
+
+    def close_with_lost_ctrl_c(self: ExportPipeline, deadline: float) -> None:
+        nonlocal fired
+        real_close(self, deadline)
+        if not fired and threading.current_thread() is threading.main_thread():
+            fired = True
+
+            class Dropped:
+                pass
+
+            dropped = Dropped()
+            ref = weakref.ref(dropped, lambda _: signal.raise_signal(signal.SIGINT))
+            del dropped  # the callback runs here, and its interrupt is lost
+            assert ref() is None
+
+    monkeypatch.setattr(ExportPipeline, "close", close_with_lost_ctrl_c)
+    output = tmp_path / "infer.jsonl"
+    with _fake_server() as endpoint:
+        config = _config(
+            endpoint,
+            output,
+            ExportConfig(
+                prometheus_listen=f"127.0.0.1:{_free_port()}",
+                prometheus_linger_seconds=10,
+            ),
+            concurrency=(2,),
+            request_count=4,
+            warmup_requests=0,
+            stream=False,
+        )
+        started = time.perf_counter()
+        with pytest.raises(KeyboardInterrupt):
+            InferenceProfiler(config).run()
+        assert time.perf_counter() - started < 8  # no 10 s linger
+    assert lost == [KeyboardInterrupt]  # the press really was dropped
+    records = _records(output)
+    assert records[-1]["event_type"] == "infer.session"
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_a_sigint_when_a_task_handle_is_popped_does_not_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Raising KeyboardInterrupt right after BaseEventLoop._run_once pops a
+    # Task step handle off loop._ready drops that handle and hangs
+    # Runner.close() forever in _cancel_all_tasks. Cancelling the main task
+    # via call_soon_threadsafe keeps the popped handle intact.
+    triggered = [False]
+
+    class _InterruptOnTaskStep(collections.deque[Any]):
+        def popleft(self) -> Any:
+            handle = super().popleft()
+            if not triggered[0]:
+                cb = getattr(handle, "_callback", None)
+                owner = getattr(cb, "__self__", None)
+                fut = getattr(owner, "_fut_waiter", None)
+                if (
+                    isinstance(owner, asyncio.Task)
+                    and not owner.done()
+                    and fut is not None
+                    and fut.done()
+                ):
+                    triggered[0] = True
+                    signal.raise_signal(signal.SIGINT)
+            return handle
+
+    real_run_case = InferenceProfiler._run_case
+
+    async def wrap_ready_then_run_case(
+        self: InferenceProfiler, *args: Any, **kwargs: Any
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        ready = getattr(loop, "_ready", None)
+        if ready is not None and not isinstance(ready, _InterruptOnTaskStep):
+            setattr(loop, "_ready", _InterruptOnTaskStep(ready))
+        await real_run_case(self, *args, **kwargs)
+
+    monkeypatch.setattr(InferenceProfiler, "_run_case", wrap_ready_then_run_case)
+    output = tmp_path / "infer.jsonl"
+    with _fake_server() as endpoint:
+        config = _config(
+            endpoint,
+            output,
+            ExportConfig(),
+            concurrency=(4,),
+            request_count=20,
+            warmup_requests=0,
+            stream=False,
+        )
+        started = time.perf_counter()
+        with pytest.raises(KeyboardInterrupt):
+            InferenceProfiler(config).run()
+        elapsed = time.perf_counter() - started
+    assert triggered == [True]
+    assert elapsed < 5.0
+    records = _records(output)
+    assert records[-1]["event_type"] == "infer.session"
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_a_background_thread_raise_signal_wakes_a_parked_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On POSIX, signal.raise_signal(SIGINT) from a background thread targets
+    # that thread rather than the main thread, so a main thread parked in
+    # selector.select(None) with no periodic timer never gets EINTR. Wiring
+    # signal.set_wakeup_fd to loop._csock wakes the selector immediately.
+    parked = threading.Event()
+
+    async def parked_capture(self: InferenceProfiler, output_path: Path) -> None:
+        parked.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(InferenceProfiler, "_capture", parked_capture)
+
+    def press_from_background_thread() -> None:
+        if parked.wait(5):
+            time.sleep(0.05)
+            signal.raise_signal(signal.SIGINT)
+
+    presser = threading.Thread(target=press_from_background_thread, daemon=True)
+    output = tmp_path / "infer.jsonl"
+    with _fake_server() as endpoint:
+        config = _config(
+            endpoint,
+            output,
+            ExportConfig(),
+            request_count=1,
+            warmup_requests=0,
+            stream=False,
+        )
+        presser.start()
+        started = time.perf_counter()
+        with pytest.raises(KeyboardInterrupt):
+            InferenceProfiler(config).run()
+        elapsed = time.perf_counter() - started
+    presser.join(5)
+    assert elapsed < 2.0
 
 
 def test_a_ctrl_c_inside_the_close_still_finishes_it(
