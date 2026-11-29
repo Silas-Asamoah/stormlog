@@ -141,9 +141,15 @@ def test_storm03_mps_collector_accepts_allocations_above_recommended_max_memory(
 
     import torch.mps as torch_mps
 
-    monkeypatch.setattr(torch_mps, "current_allocated_memory", lambda: used_38g)
-    monkeypatch.setattr(torch_mps, "driver_allocated_memory", lambda: used_38g)
-    monkeypatch.setattr(torch_mps, "recommended_max_memory", lambda: soft_rec_32g)
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "recommended_max_memory", lambda: soft_rec_32g, raising=False
+    )
 
     collector = collectors.MPSDeviceCollector("mps")
     result = collector.sample_with_diagnostics()
@@ -154,6 +160,50 @@ def test_storm03_mps_collector_accepts_allocations_above_recommended_max_memory(
     assert result.sample.free_bytes == physical_48g - used_38g
     collectors.validate_device_memory_sample(
         result.sample, collector.capabilities(), partial_fields=result.partial_fields
+    )
+
+
+def test_storm03_mps_collector_handles_missing_recommended_max_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """STORM-03: MPS collector falls back to physical memory on PyTorch < 2.3 without recommended_max_memory."""
+    gib = 1024**3
+    physical_48g = 48 * gib
+    used_38g = 38 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=physical_48g),
+    )
+
+    import torch.mps as torch_mps
+
+    monkeypatch.delattr(torch_mps, "recommended_max_memory", raising=False)
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_38g, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    capabilities = collector.capabilities()
+    result = collector.sample_with_diagnostics()
+
+    assert capabilities.supports_device_total is True
+    assert capabilities.supports_device_free is True
+    assert result.sample is not None
+    assert result.sample.used_bytes == used_38g
+    assert result.sample.total_bytes == physical_48g
+    assert result.sample.free_bytes == physical_48g - used_38g
+    collectors.validate_device_memory_sample(
+        result.sample, capabilities, partial_fields=result.partial_fields
     )
 
 
