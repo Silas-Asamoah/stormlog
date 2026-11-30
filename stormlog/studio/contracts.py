@@ -1,9 +1,9 @@
 """Types shared by Studio's components.
 
-This module is the step-0 contract of Stormlog Studio's server layer: the
-types every component (C1 to C5) produces or consumes, a Protocol for each
-component the application context holds, the error classes and the wire
-encoder. A change goes through the lead.
+This module is the contract of Stormlog Studio's server layer: the
+types every component (the index, selections, the server, the routes and
+the test fixtures) produces or consumes, a Protocol for each component
+the application context holds, the error classes and the wire encoder.
 
 Units:
 
@@ -18,7 +18,8 @@ Units:
 - SHA-256 digests are 64 lower-case hex characters.
 - None means "no value", never zero.
 
-Imports: the standard library, :mod:`stormlog.infer.populations` and
+Imports: the standard library, :mod:`stormlog.infer.artifact_lines` (the
+line types, re-exported), :mod:`stormlog.infer.populations` and
 :mod:`stormlog.infer.slo` only, so every component can import this module
 and this module imports no component.
 """
@@ -37,8 +38,14 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, BinaryIO, ClassVar, Literal, Protocol
+from typing import Any, BinaryIO, ClassVar, Literal, Protocol, runtime_checkable
 
+from stormlog.infer.artifact_lines import (
+    FileIdentity,
+    LineProblem,
+    LineRef,
+    ProblemCode,
+)
 from stormlog.infer.populations import MeasuredInterval, Membership
 from stormlog.infer.slo import CriterionValue, client_values
 
@@ -54,7 +61,11 @@ __all__ = [
     "NotResident",
     "RequestRow",
     "DictRow",
+    "identity_text",
     "RequestTable",
+    "GapPool",
+    "ColumnarTable",
+    "columnar",
     "DictTable",
     "IndexStatus",
     "IndexFailure",
@@ -90,6 +101,8 @@ __all__ = [
     "artifact_block",
     "envelope",
     "IndexRegistry",
+    "PublishingRegistry",
+    "publish_hook",
     "WorkspaceRoot",
     "TokenStore",
     "WorkspaceScanner",
@@ -102,9 +115,9 @@ __all__ = [
     "Composer",
 ]
 
-# Every document's ``format`` is this prefix plus its name (§5.1).
+# Every document's ``format`` is this prefix plus its name.
 FORMAT_PREFIX = "stormlog.studio."
-# Every step-0 document is at version 1; a shape change is a new version.
+# Every document is at version 1; a shape change is a new version.
 SCHEMA_VERSION = 1
 # The largest integer a JavaScript number holds exactly: 2**53 - 1.
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -115,49 +128,14 @@ _DOCUMENT_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _ENVELOPE_KEYS = frozenset({"format", "schema_version", "artifact"})
 
 
-# --- Lines and files -------------------------------------------------- (C1 produces)
+# --- Lines and files (the reader and the index produce) -----------------------
+#
+# LineRef, ProblemCode, LineProblem and FileIdentity live in
+# stormlog.infer.artifact_lines, so the core reader that produces them never
+# imports Studio; they are re-exported here under the same names.
 
 
-@dataclass(frozen=True)
-class LineRef:
-    """Where one line of an artifact is, and what its bytes hash to."""
-
-    line: int  # 0-based
-    offset: int  # byte offset of the line's first byte
-    length: int  # bytes, without the b"\n"
-    sha256: str  # hex, of those bytes (diagnosis_inputs.line_digest)
-
-
-ProblemCode = Literal[
-    "not_json",
-    "not_object",
-    "undecodable",
-    "oversized",
-    "unsupported_version",
-    "truncated_final_line",
-]
-
-
-@dataclass(frozen=True)
-class LineProblem:
-    """A line the reader or the index could not use, and why."""
-
-    ref: LineRef
-    code: ProblemCode
-    detail: str  # scrubbed, at most 200 characters
-
-
-@dataclass(frozen=True)
-class FileIdentity:
-    """What ``os.fstat`` said about the artifact at the last read."""
-
-    device: int
-    inode: int
-    size: int
-    mtime_ns: int
-
-
-# --- Rows ------------------------------------------------------ (C1 implements, C2 reads)
+# --- Rows (the index implements, selection and summaries read) ----------------
 
 
 class NotResident(Exception):
@@ -179,12 +157,16 @@ class RequestRow(Mapping[str, Any]):
     record whatever the pools hold (request detail) builds it from the other
     keys plus :meth:`load_gaps` and :meth:`load_error_message`.
 
-    The identity properties follow one rule for a record that lacks the
-    field: ``str(record.get(key, "unknown"))``, as the analyzer groups
-    ``case_id``. C1's ``index.ColumnRow`` and :class:`DictRow` implement it.
+    The identity properties follow one rule, :func:`identity_text`: a
+    record that lacks the field, or holds null in it, gives ``"unknown"``;
+    any other value gives ``str(value)``. A null means "unknown", never
+    ``"None"``. ``index.ColumnRow`` and :class:`DictRow`
+    implement it. The analyzer groups a null ``case_id`` as ``"None"``
+    today, so a null ``case_id`` is outside the analyzer parity until the
+    analyzer adopts the same rule.
 
     Every attribute is an abstract read-only property, so a subclass may
-    read it from a column store on access (C1) or keep it in a field
+    read it from a column store on access (the index) or keep it in a field
     (:class:`DictRow`), and mypy accepts both.
     """
 
@@ -208,17 +190,17 @@ class RequestRow(Mapping[str, Any]):
     @property
     @abstractmethod
     def session_id(self) -> str:
-        """``str(record.get("session_id", "unknown"))``.
+        """``identity_text(record.get("session_id"))``.
 
-        ``"unknown"`` never counts as a second session in C1's
-        ``multiple_sessions`` check.
+        ``"unknown"`` (absent or null) never counts as a second session
+        in the index's ``multiple_sessions`` check.
         """
         raise NotImplementedError
 
     @property
     @abstractmethod
     def request_id(self) -> str:
-        """``str(record.get("request_id", "unknown"))``."""
+        """``identity_text(record.get("request_id"))``."""
         raise NotImplementedError
 
     @property
@@ -230,13 +212,13 @@ class RequestRow(Mapping[str, Any]):
     @property
     @abstractmethod
     def case_id(self) -> str:
-        """``str(record.get("case_id", "unknown"))``."""
+        """``identity_text(record.get("case_id"))``."""
         raise NotImplementedError
 
     @property
     @abstractmethod
     def phase(self) -> str:
-        """``str(record.get("phase", "unknown"))``."""
+        """``identity_text(record.get("phase"))``."""
         raise NotImplementedError
 
     @property
@@ -252,6 +234,17 @@ class RequestRow(Mapping[str, Any]):
     @abstractmethod
     def gap_count(self) -> int:
         """``len(chunk_interarrival_ms)`` as written; 0 without a list."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def numeric_gap_count(self) -> int:
+        """The gaps that are finite numbers (``report_stats.is_number``).
+
+        The analyzer's chunk statistics keep only these, so a streamed
+        response's content-chunk count is this plus 1, not
+        ``gap_count + 1``. Known without reading the line.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -270,7 +263,7 @@ class RequestRow(Mapping[str, Any]):
 
 
 class DictRow(RequestRow):
-    """A resident row over a plain dict, for C2's tests and for fixtures.
+    """A resident row over a plain dict, for selection tests and for fixtures.
 
     A given ``ref`` is used as is, so a fixture over a real file can carry
     the record's real line reference; ``line`` is then ignored. Without one,
@@ -290,14 +283,17 @@ class DictRow(RequestRow):
         self._record: dict[str, Any] = dict(record)
         self._index = index
         self._ref = _synthetic_ref(self._record, line) if ref is None else ref
-        self._session_id = str(record.get("session_id", "unknown"))
-        self._request_id = str(record.get("request_id", "unknown"))
+        self._session_id = identity_text(record.get("session_id"))
+        self._request_id = identity_text(record.get("request_id"))
         self._record_id = _request_record_id(record)
-        self._case_id = str(record.get("case_id", "unknown"))
-        self._phase = str(record.get("phase", "unknown"))
+        self._case_id = identity_text(record.get("case_id"))
+        self._phase = identity_text(record.get("phase"))
         self._client = MappingProxyType(client_values(record))
         gaps = record.get("chunk_interarrival_ms")
         self._gap_count = len(gaps) if isinstance(gaps, list) else 0
+        self._numeric_gap_count = (
+            sum(map(_is_finite_number, gaps)) if isinstance(gaps, list) else 0
+        )
 
     @property
     def index(self) -> int:
@@ -335,6 +331,10 @@ class DictRow(RequestRow):
     def gap_count(self) -> int:
         return self._gap_count
 
+    @property
+    def numeric_gap_count(self) -> int:
+        return self._numeric_gap_count
+
     def __getitem__(self, key: str) -> Any:
         return self._record[key]
 
@@ -355,6 +355,13 @@ class DictRow(RequestRow):
         return message if isinstance(message, str) else None
 
 
+def identity_text(value: Any) -> str:
+    """A row's identity value (``session_id``, ``request_id``, ``case_id``,
+    ``phase``) from the record's value: ``"unknown"`` for None (the field
+    is absent or null), else ``str(value)``."""
+    return "unknown" if value is None else str(value)
+
+
 def _synthetic_ref(record: Mapping[str, Any], line: int) -> LineRef:
     encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return LineRef(
@@ -366,9 +373,11 @@ def _synthetic_ref(record: Mapping[str, Any], line: int) -> LineRef:
 
 
 def _gap_value(gap: Any) -> float:
-    if isinstance(gap, (int, float)) and not isinstance(gap, bool):
-        return float(gap)
-    return math.nan
+    """``gap`` as a float, or NaN for what is not a number: a string, a
+    bool, None, or an int too large for a float, which would overflow."""
+    if isinstance(gap, float):
+        return gap
+    return float(gap) if _is_finite_number(gap) else math.nan
 
 
 def _request_record_id(record: Mapping[str, Any]) -> str | None:
@@ -385,15 +394,15 @@ def _request_record_id(record: Mapping[str, Any]) -> str | None:
     return f"{event_type}/{request_id}"
 
 
-# --- Columns ------------------------------------------- (C1 implements, C2 reads; D-1)
+# --- Columns (the index implements, selection and summaries read) -------------
 
 
 class RequestTable(Protocol):
-    """Column access to an index snapshot's client requests (Fable's D-1).
+    """Column access to an index snapshot's client requests.
 
-    The path C2 uses to filter, sort and aggregate on arrays, so a selection
-    over 500,000 rows builds no row views: C2 builds :class:`RequestRow`
-    views only for the rows it returns.
+    The path ``selection`` uses to filter, sort and aggregate on arrays, so
+    a selection over 500,000 rows builds no row views: ``selection`` builds
+    :class:`RequestRow` views only for the rows it returns.
 
     ``column(name)`` has one element per row of ``IndexSnapshot.requests``,
     in the same order, and its elements equal what the rows give:
@@ -414,16 +423,87 @@ class RequestTable(Protocol):
     def column(self, name: str) -> Sequence[Any]: ...
 
 
-class DictTable:
-    """A :class:`RequestTable` over resident rows, for C2's tests and fixtures.
+@dataclass(frozen=True)
+class GapPool:
+    """Every row's chunk gaps as one flat float64 sequence.
 
-    It reads the rows one by one, so it is as slow as row access; C1's index
-    keeps real columns.
+    Row ``i``'s gaps are ``values[starts[i] : starts[i] + counts[i]]``, in
+    written order, in float milliseconds, NaN where the element was not a
+    number (as :meth:`RequestRow.load_gaps`; ``report_stats.is_number``
+    drops it). ``counts[i]`` is ``RequestRow.gap_count``: 0 for a record
+    whose ``chunk_interarrival_ms`` is absent, null or not a list, and
+    ``starts[i]`` is then where its gaps would have started. ``values`` is
+    an ``array('d')`` (or another float sequence), ``starts`` and
+    ``counts`` int sequences, one element per row.
+    """
+
+    values: Sequence[float]
+    starts: Sequence[int]
+    counts: Sequence[int]
+
+
+@runtime_checkable
+class ColumnarTable(RequestTable, Protocol):
+    """A :class:`RequestTable` with flat arrays for columnar summaries.
+
+    ``index.ColumnTable`` and :class:`DictTable` implement it; a
+    table that does not is still a valid :class:`RequestTable`, so a reader
+    asks :func:`columnar` and falls back on rows when it gives None.
+
+    Units and rules:
+
+    - :meth:`client_values` is float64 milliseconds, one per row, NaN where
+      ``requests[i].client[metric].value_ms`` is None.
+    - :meth:`client_reasons` gives per-row codes into a table of
+      ``(reason, not_applicable)`` pairs, ``requests[i].client[metric]``'s
+      fields; code 0 is always ``(None, False)``.
+    - The status column is ``column("status")`` (None where absent).
+    - :meth:`line_refs` is ``requests[i].ref`` for every row, built on
+      access without a row view; :meth:`line_lengths` is their
+      ``length`` (bytes without the newline).
+    - :meth:`gap_counts` is ``requests[i].gap_count``; :meth:`gap_pool` is
+      :class:`GapPool`, and raises :class:`NotResident` when the gap pool
+      is not resident (``gaps_resident`` false).
+
+    Immutability: each result has one element per row of the snapshot
+    (``len(table)``), never changes as later batches land, and is cached
+    per table. Every ``array`` in it is a copy, never a view of the
+    index's growing arrays, so ``numpy.frombuffer`` on it is safe.
+    Callers must not mutate it.
+    """
+
+    def client_values(self, metric: str) -> Sequence[float]: ...
+
+    def client_reasons(
+        self, metric: str
+    ) -> tuple[Sequence[int], tuple[tuple[str | None, bool], ...]]: ...
+
+    def line_refs(self) -> Sequence[LineRef]: ...
+
+    def line_lengths(self) -> Sequence[int]: ...
+
+    def gap_counts(self) -> Sequence[int]: ...
+
+    def gap_pool(self) -> GapPool: ...
+
+
+def columnar(table: RequestTable) -> ColumnarTable | None:
+    """``table`` when it has :class:`ColumnarTable`'s arrays, else None."""
+    return table if isinstance(table, ColumnarTable) else None
+
+
+class DictTable:
+    """A :class:`ColumnarTable` over resident rows, for selection tests and fixtures.
+
+    It reads the rows one by one, so it is as slow as row access; the index
+    keeps real columns. Its gap pool is the rows' :meth:`RequestRow.load_gaps`,
+    so it never raises :class:`NotResident`.
     """
 
     def __init__(self, rows: Sequence[RequestRow]) -> None:
         self._rows = tuple(rows)
         self._columns: dict[str, tuple[Any, ...]] = {}
+        self._pool: GapPool | None = None
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -435,6 +515,41 @@ class DictTable:
             self._columns[name] = cached
         return cached
 
+    def client_values(self, metric: str) -> Sequence[float]:
+        return array(
+            "d", (_nan_if_none(row.client[metric].value_ms) for row in self._rows)
+        )
+
+    def client_reasons(
+        self, metric: str
+    ) -> tuple[Sequence[int], tuple[tuple[str | None, bool], ...]]:
+        table: dict[tuple[str | None, bool], int] = {(None, False): 0}
+        codes = array("H")
+        for row in self._rows:
+            value = row.client[metric]
+            key = (value.reason, value.not_applicable)
+            codes.append(table.setdefault(key, len(table)))
+        return codes, tuple(table)
+
+    def line_refs(self) -> Sequence[LineRef]:
+        return tuple(row.ref for row in self._rows)
+
+    def line_lengths(self) -> Sequence[int]:
+        return array("q", (row.ref.length for row in self._rows))
+
+    def gap_counts(self) -> Sequence[int]:
+        return array("q", (row.gap_count for row in self._rows))
+
+    def gap_pool(self) -> GapPool:
+        if self._pool is None:
+            values, starts, counts = array("d"), array("q"), array("q")
+            for row in self._rows:
+                starts.append(len(values))
+                values.extend(row.load_gaps())
+                counts.append(len(values) - starts[-1])
+            self._pool = GapPool(values, starts, counts)
+        return self._pool
+
 
 def _cell(row: RequestRow, name: str) -> Any:
     if name.startswith(CLIENT_COLUMN_PREFIX):
@@ -442,13 +557,21 @@ def _cell(row: RequestRow, name: str) -> Any:
     return row.get(name)
 
 
-# --- Index snapshots --------------------------------------------------- (C1 produces)
+def _nan_if_none(value: float | None) -> float:
+    return math.nan if value is None else value
+
+
+# --- Index snapshots (the index produces) -------------------------------------
 
 IndexStatus = Literal["building", "ready", "partial", "failed"]
+# "internal": indexing raised an unexpected error (logged); the index
+# stops for good, so it never stays "building".
 IndexFailure = Literal[
-    "unreadable", "not_an_inference_artifact", "audio", "multiple_sessions"
+    "unreadable", "not_an_inference_artifact", "audio", "multiple_sessions", "internal"
 ]
-LimitHit = Literal["rows", "gaps", "error_messages", "samples", "kept_records"]
+LimitHit = Literal[
+    "rows", "gaps", "error_messages", "samples", "kept_records", "contexts"
+]
 
 
 @dataclass(frozen=True)
@@ -465,13 +588,13 @@ class SessionInfo:
 
 @dataclass(frozen=True)
 class IndexSnapshot:
-    """An immutable view of one index after one batch (§4.4).
+    """An immutable view of one index after one batch.
 
     Columns are append-only, so a snapshot shares them with later ones,
     bounded by its own length. ``requests`` gives row views; ``table`` and
-    :meth:`column` give the same values by column (D-1).
+    :meth:`column` give the same values by column.
 
-    C1 passes every kept record (``kept``, and the session ``config`` it
+    The index passes every kept record (``kept``, and the session ``config`` it
     digests) through :func:`finite_copy` once, at index time, so a NaN or
     an infinity that ``json.loads`` accepted cannot make
     :func:`encode_json` refuse a document that embeds one.
@@ -479,8 +602,8 @@ class IndexSnapshot:
     ``failure == "multiple_sessions"`` means the file's client requests or
     session records name two or more distinct ``session_id`` values other
     than ``"unknown"``. A ``session_id`` of ``"unknown"`` (a record that
-    lacks the field, :class:`RequestRow`'s identity rule) never counts as a
-    second session.
+    lacks the field or holds null in it, :class:`RequestRow`'s identity
+    rule) never counts as a second session.
     """
 
     path: str  # root-relative POSIX path
@@ -499,7 +622,7 @@ class IndexSnapshot:
     origin_ns: int | None
     session: SessionInfo | None
     requests: Sequence[RequestRow]  # client requests, file order, all phases
-    table: RequestTable  # the same requests by column (D-1)
+    table: RequestTable  # the same requests by column
     by_request_id: Mapping[str, tuple[int, ...]]  # request_id -> indexes into requests
     samples: Sequence[Mapping[str, Any]]  # infer.system_sample rows, no metadata
     kept: Mapping[str, tuple[Mapping[str, Any], ...]]  # event_type -> finite records
@@ -513,17 +636,29 @@ class IndexSnapshot:
     limits_hit: frozenset[LimitHit]
     gaps_resident: bool
     error_messages_resident: bool
+    # the first line not indexed when a budget stopped the build
+    # ("rows" in limits_hit): bytes_read is cut.offset. None otherwise.
+    cut: LineRef | None = None
+    # complete lines consumed, blank and problem lines included (the next
+    # line's number); None from a producer that does not count lines (a
+    # test stand-in). The index always sets it.
+    line_count: int | None = None
+    # problem_count by LineProblem.code; its values sum to problem_count.
+    # "unsupported_version" counts client infer.request lines at another
+    # version, which are never rows, apart from server-view
+    # requests, which inventory counts. Empty from a stand-in.
+    problem_counts: Mapping[str, int] = field(default_factory=dict)
 
     def column(self, name: str) -> Sequence[Any]:
-        """One request field for every row, in file order (D-1).
+        """One request field for every row, in file order.
 
-        The path C2 uses to filter and sort on arrays; see
+        The path ``selection`` uses to filter and sort on arrays; see
         :class:`RequestTable` for the names and the guarantees.
         """
         return self.table.column(name)
 
 
-# --- Filters and selections ------------------------------ (C2 produces, C4 passes on)
+# --- Filters and selections (selection produces, the routes pass on) ----------
 
 Phase = Literal["measured", "warmup", "all"]
 SortKey = Literal[
@@ -559,7 +694,7 @@ class LatencyRange:
 
 @dataclass(frozen=True)
 class RequestFilter:
-    """Conditions on client requests, in canonical form (§5.3)."""
+    """Conditions on client requests, in canonical form."""
 
     phase: Phase = "measured"
     cases: tuple[str, ...] = ()  # sorted, unique; () is every case
@@ -574,12 +709,12 @@ class RequestFilter:
 
 @dataclass(frozen=True)
 class RateScope:
-    """Whether a selection has a rate, over which interval, or why not (§3.3)."""
+    """Whether a selection has a rate, over which interval, or why not."""
 
     eligible: bool
     rule: Literal["case", "segment"] | None
     interval: MeasuredInterval | None
-    reason: str | None  # a §3.3 reason or the case's CaseIntervals.rate_reason
+    reason: str | None  # a no-rate reason or the case's CaseIntervals.rate_reason
 
 
 @dataclass(frozen=True)
@@ -625,7 +760,7 @@ class Page:
     generation_moved: bool
 
 
-# --- HTTP ------------------------------------------------- (C3 serves, C3 and C4 route)
+# --- HTTP (httpd serves; security and api define routes) ----------------------
 
 
 @dataclass(frozen=True)
@@ -657,22 +792,22 @@ class Route:
     """One exact method and path, its auth and its deadline."""
 
     method: Literal["GET", "POST"]
-    path: str  # exact; no path parameters in slice 1
+    path: str  # exact; no path parameters
     auth: Auth
     handler: Callable[[HttpRequest], HttpResponse]
     deadline_s: float | None = 30.0  # 600 for export and line; None for streams
 
 
-# --- Errors --------------------------------------------------- (anyone raises, C3 renders)
+# --- Errors (anyone raises, httpd renders) ------------------------------------
 
 
 class StudioError(Exception):
-    """An error with an HTTP status and a ``stormlog.studio.error`` body (§5.2).
+    """An error with an HTTP status and a ``stormlog.studio.error`` body.
 
     ``verdict_status`` is the ``stormlog.exit_codes`` verdict the status
     pairs with, None for security rejections. ``message`` is shown to the
-    user; C3 passes it through ``scrub_text(..., max_bytes=512)`` before
-    rendering (§7.6).
+    user; httpd passes it through ``scrub_text(..., max_bytes=512)`` before
+    rendering.
     """
 
     http_status: ClassVar[int] = 500
@@ -759,9 +894,9 @@ class BusyError(StudioError):
 
 
 class NotReady(Exception):
-    """The analysis is still running: C3 answers 202, not an error.
+    """The analysis is still running: httpd answers 202, not an error.
 
-    Only C4's analysis routes raise it, while the out-of-process analysis
+    Only the analysis routes raise it, while the out-of-process analysis
     of the artifact is ``pending`` or ``running`` (:class:`AnalysisCache`).
     No index raises it: :meth:`IndexRegistry.snapshot` always returns a
     snapshot, a zero-row ``status="building"`` one until the first batch
@@ -769,25 +904,32 @@ class NotReady(Exception):
     ``artifact.status: "building"`` instead.
 
     ``state`` is the complete ``stormlog.studio.analysis`` document, built
-    and enveloped by C4 (``envelope("analysis", body, snapshot)``). C3
+    and enveloped by the route (``envelope("analysis", body, snapshot)``). httpd
     serves it verbatim, through :func:`encode_json`, with status 202 and
     ``Retry-After: retry_after_s``, and adds nothing to it. A ``state``
-    whose ``format`` is not ``stormlog.studio.analysis`` raises ValueError.
+    whose ``format`` is not ``stormlog.studio.analysis``, or that has no
+    ``artifact`` block (the analysis document is artifact-scoped), raises
+    ValueError; so does a ``retry_after_s`` that is not an int ≥ 0 (httpd
+    writes it into a header; a bool is not an int here).
     """
 
     def __init__(self, state: Mapping[str, Any], retry_after_s: int = 1) -> None:
         if state.get("format") != FORMAT_PREFIX + "analysis":
             raise ValueError("NotReady.state is a stormlog.studio.analysis document")
+        if "artifact" not in state:
+            raise ValueError("NotReady.state carries the snapshot's artifact block")
+        if type(retry_after_s) is not int or retry_after_s < 0:
+            raise ValueError("NotReady.retry_after_s is an int of at least 0")
         super().__init__("not ready")
         self.state: dict[str, Any] = dict(state)
         self.retry_after_s = retry_after_s
 
 
-# --- Wire ---------------------------------------------------------------- (lead)
+# --- Wire ---------------------------------------------------------------------
 
 
 def to_wire(value: Any) -> Any:
-    """A JSON-ready copy of ``value`` under §5.1's number rules, recursively.
+    """A JSON-ready copy of ``value`` under Studio's number rules, recursively.
 
     An integer whose nearest enclosing key ends in ``_ns`` (alone, or in a
     list or nested list under that key) becomes a decimal string, and so
@@ -801,7 +943,10 @@ def to_wire(value: Any) -> Any:
     check: a ``numbers.Integral`` becomes an ``int`` (and then follows the
     integer rules), a ``numbers.Real`` a ``float``. Any other object with a
     callable ``tolist`` (a numpy array or scalar, ``numpy.bool_`` included)
-    becomes ``tolist()``, wired in turn. Any other type raises TypeError.
+    becomes ``tolist()``, wired in turn. Any other type raises TypeError,
+    and so do ``bytes``, ``bytearray`` and a ``memoryview`` of bytes
+    (format ``B``, ``b`` or ``c``): bytes have no JSON form. A memoryview of
+    numbers (``d``, ``q``, ...) is a list.
     """
     return _wire(value, ns=False)
 
@@ -820,6 +965,8 @@ def _wire(value: Any, *, ns: bool) -> Any:
 
 def _wire_foreign(value: Any, *, ns: bool) -> Any:
     """Numbers and arrays of other libraries, by the numbers ABCs or tolist."""
+    if _is_bytes(value):
+        raise TypeError(f"no wire form for {type(value).__name__} of bytes")
     if isinstance(value, numbers.Integral):
         return _wire(int(value), ns=ns)
     if isinstance(value, numbers.Real):
@@ -848,11 +995,35 @@ def _wire_key(key: Any) -> str:
     raise TypeError(f"no wire form for a {type(key).__name__} key")
 
 
+_BYTE_FORMATS = frozenset({"B", "b", "c"})
+
+
+#: ``report_stats.FLOAT_INT_LIMIT``: the smallest int ``float()`` overflows.
+_FLOAT_INT_LIMIT = 2**1024 - 2**970
+
+
+def _is_finite_number(value: Any) -> bool:
+    """``report_stats.is_number``, which the contract does not import."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return -_FLOAT_INT_LIMIT < value < _FLOAT_INT_LIMIT
+    return False
+
+
+def _is_bytes(value: Any) -> bool:
+    if isinstance(value, (bytes, bytearray)):
+        return True
+    return isinstance(value, memoryview) and value.format in _BYTE_FORMATS
+
+
 def _is_list_like(value: Any) -> bool:
     if isinstance(value, (list, tuple, array)):
         return True
-    return isinstance(value, Sequence) and not isinstance(
-        value, (str, bytes, bytearray)
+    return (
+        isinstance(value, Sequence)
+        and not isinstance(value, str)
+        and not _is_bytes(value)
     )
 
 
@@ -914,11 +1085,13 @@ def encode_json(document: Mapping[str, Any]) -> bytes:
 
 
 def artifact_block(snapshot: IndexSnapshot) -> dict[str, Any]:
-    """The ``artifact`` block every artifact-scoped document carries (§5.1).
+    """The ``artifact`` block every artifact-scoped document carries.
 
     ``terminal`` is False for a file with no session record: no terminal
     record exists. ``size`` is None when the file was never statted
-    (``identity`` is None). ``limits_hit`` is sorted.
+    (``identity`` is None). ``limits_hit`` is sorted. ``cut`` is the first
+    line not indexed (``line``, ``offset``, ``length``, ``sha256``) when a
+    budget stopped the build, so the partial banner can name it; else None.
     """
     session = snapshot.session
     return {
@@ -937,6 +1110,16 @@ def artifact_block(snapshot: IndexSnapshot) -> dict[str, Any]:
         "gaps_resident": snapshot.gaps_resident,
         "error_messages_resident": snapshot.error_messages_resident,
         "limits_hit": sorted(snapshot.limits_hit),
+        "cut": None if snapshot.cut is None else _ref_block(snapshot.cut),
+    }
+
+
+def _ref_block(ref: LineRef) -> dict[str, Any]:
+    return {
+        "line": ref.line,
+        "offset": ref.offset,
+        "length": ref.length,
+        "sha256": ref.sha256,
     }
 
 
@@ -965,22 +1148,22 @@ def envelope(
     return document
 
 
-# --- Components the app context holds ------------------------------------------
+# --- Components the app context holds -----------------------------------------
 
 
 class IndexRegistry(Protocol):
-    """C1: ``index.ArtifactIndexes``."""
+    """``index.ArtifactIndexes``."""
 
     def snapshot(self, rel: str) -> IndexSnapshot:
         """The current snapshot of ``rel``, without waiting for a build.
 
         Never raises :class:`NotReady`. Resolves ``rel`` (NotFoundError,
-        ForbiddenError). As soon as C1 schedules a build of ``rel``, it
+        ForbiddenError). As soon as the index schedules a build of ``rel``, it
         publishes a zero-row snapshot with ``status="building"`` (no
         requests, ``bytes_read`` 0, ``identity`` None until the first
         ``fstat``), so this always has a snapshot to return and every
         artifact route answers 200 with ``artifact.status: "building"``;
-        the frontend re-reads it every 2 s (§4.4). Schedules a refresh on
+        the frontend re-reads it every 2 s. Schedules a refresh on
         the builder pool when the last ``stat`` is more than 1 s old.
         """
         ...
@@ -1011,8 +1194,43 @@ class IndexRegistry(Protocol):
         ...
 
 
+@runtime_checkable
+class PublishingRegistry(IndexRegistry, Protocol):
+    """An :class:`IndexRegistry` with a publish hook.
+
+    ``index.ArtifactIndexes`` implements it. It is a protocol of its
+    own so that a test stand-in for :class:`IndexRegistry` stays one; ``app``
+    asks :func:`publish_hook` for it and warms nothing when it gives None.
+    """
+
+    def add_publish_listener(self, fn: Callable[[IndexSnapshot], None]) -> None:
+        """Call ``fn(snapshot)`` after each snapshot an index publishes.
+
+        Called on the builder pool, on the thread that built the snapshot,
+        after the snapshot is current, for each new generation and for each
+        ``dataclasses.replace`` republish (same rows; ``growing``,
+        ``identity``, ``status`` or the problems changed). Not called for a
+        snapshot whose status is ``building`` (the zero-row one of a new
+        index, or a batch of its first build), so a warm-up does not run
+        per batch of a large file. Listeners run in
+        the order added; one that raises is logged and the others still
+        run. ``app`` warms caches with it, such as ``selection.case_facts``.
+
+        A replace shares the earlier snapshot's ``table`` (and its rows),
+        so a cache keyed on ``id(snapshot.table)`` survives a replace and
+        misses only on new rows or a new index; hold the snapshot (or the
+        table) beside the key, so the id is not reused.
+        """
+        ...
+
+
+def publish_hook(registry: IndexRegistry) -> PublishingRegistry | None:
+    """``registry`` when it takes publish listeners, else None."""
+    return registry if isinstance(registry, PublishingRegistry) else None
+
+
 class WorkspaceRoot(Protocol):
-    """C3: ``security.RootDirectory`` (§7.4)."""
+    """``security.RootDirectory``."""
 
     path: Path  # the root's real path
 
@@ -1031,7 +1249,7 @@ class WorkspaceRoot(Protocol):
 
 
 class TokenStore(Protocol):
-    """C3: ``security.SessionTokens`` (§7.2)."""
+    """``security.SessionTokens``."""
 
     def issue_admin(self) -> str:
         """The admin token, once, for the state file."""
@@ -1059,10 +1277,15 @@ class TokenStore(Protocol):
 
 
 class WorkspaceScanner(Protocol):
-    """C4: ``workspace.ArtifactScanner``."""
+    """``workspace.ArtifactScanner``."""
 
     def scan(self) -> None:
         """Queue a scan on the builder pool; BusyError while one runs."""
+        ...
+
+    def wait(self, timeout_s: float) -> bool:
+        """Whether no scan is running, waiting up to ``timeout_s`` for one
+        to finish; never raises on a timeout."""
         ...
 
     def state(self) -> dict[str, Any]:
@@ -1078,7 +1301,7 @@ class WorkspaceScanner(Protocol):
 
 @dataclass(frozen=True)
 class AnalysisState:
-    """Where the out-of-process analyzer is for one artifact (decision 12)."""
+    """Where the out-of-process analyzer is for one artifact."""
 
     status: Literal["pending", "running", "ready", "unavailable", "failed"]
     reason: str | None  # over_size_cap, growing, timeout, nonzero_exit, ...
@@ -1088,12 +1311,12 @@ class AnalysisState:
 
 
 class AnalysisCache(Protocol):
-    """C4: ``analysis_cache.AnalyzerRunner``.
+    """``analysis_cache.AnalyzerRunner``.
 
     The analysis routes read :meth:`get`. While the state is ``pending``
     or ``running`` they raise :class:`NotReady` with the complete
-    ``stormlog.studio.analysis`` document as ``state`` (enveloped by C4,
-    with the snapshot's artifact block), and C3 serves it verbatim with
+    ``stormlog.studio.analysis`` document as ``state`` (enveloped by the route,
+    with the snapshot's artifact block), and httpd serves it verbatim with
     202 and Retry-After. This is the only 202 in Studio's API; every other
     state of the analysis, and every index state, is answered with 200.
     """
@@ -1108,7 +1331,7 @@ class AnalysisCache(Protocol):
 
 
 class DocumentCache(Protocol):
-    """C4: ``cache.Documents``; keys hold path, index ID, generation, params."""
+    """``cache.Documents``; keys hold path, index ID, generation, params."""
 
     def selection(
         self, key: tuple[str, ...], make: Callable[[], Selection]
@@ -1125,7 +1348,7 @@ class DocumentCache(Protocol):
 
 @dataclass(frozen=True)
 class Limits:
-    """The bounds of §8.1; sizes in bytes."""
+    """Studio's bounds; sizes in bytes."""
 
     max_connections: int = 16
     head_bytes: int = 16 * 2**10
@@ -1140,6 +1363,7 @@ class Limits:
     sample_bytes: int = 32 * 2**20
     kept_bytes: int = 16 * 2**20
     kept_record_bytes: int = 64 * 2**10
+    context_bytes: int = 16 * 2**20  # infer.context definitions the decoder holds
     line_bytes: int = 64 * 2**20
     scan_depth: int = 8
     scan_entries: int = 50_000
@@ -1154,11 +1378,12 @@ class Limits:
     text_chars: int = 256
     cached_documents: int = 64
     cached_selections: int = 16
+    max_cases: int = 200  # cases /artifact/cases summarises
 
 
 @dataclass(frozen=True)
 class LaunchOptions:
-    """What C3's cli builds from argv."""
+    """What ``cli`` builds from argv."""
 
     root: Path
     open_path: str | None
@@ -1173,7 +1398,7 @@ class LaunchOptions:
 
 @dataclass(frozen=True)
 class StudioContext:
-    """Everything a route needs; built only by ``app.build_context`` (C4)."""
+    """Everything a route needs; built only by ``app.build_context``."""
 
     instance_id: str  # 32 hex characters
     version: str  # stormlog.__version__
@@ -1187,5 +1412,5 @@ class StudioContext:
     pool: Executor  # the builder pool
 
 
-# C3's cli.main(argv, *, compose=None) takes one; the default imports app.
+# cli.main(argv, *, compose=None) takes one; the default imports app.
 Composer = Callable[[LaunchOptions], tuple[StudioContext, list[Route]]]
