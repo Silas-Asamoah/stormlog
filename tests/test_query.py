@@ -2065,6 +2065,61 @@ def test_compare_oom_event_issue_keeps_exact_matches(tmp_path: Path) -> None:
     assert not any("issue hits" in warning for warning in result.warnings)
 
 
+_OOM_EVENT_FIELDS = {"event_type", "is_alert", "severity", "context"}
+
+
+def _compared(result: Any) -> set[str]:
+    return {row.field for row in result.fields} | {row.field for row in result.skipped}
+
+
+def test_compare_oom_event_issue_leaves_out_what_its_error_events_share(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            event_type="error",
+            context="CUDA out of memory. Tried to allocate 2.00 GiB",
+            metadata={"backend": "cuda", "oom_reason": "torch.cuda.OutOfMemoryError"},
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert {link.source_kind for link in issue.evidence} == {"telemetry_json"}
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not _OOM_EVENT_FIELDS & _compared(result)
+    assert _OOM_EVENT_FIELDS <= set(result.excluded_fields)
+
+
+def test_compare_oom_bundle_issue_still_compares_the_event_fields(
+    tmp_path: Path,
+) -> None:
+    # Bundle hits are the ordinary samples before the dump, so their event
+    # type, alert flag, severity and message can differ from the baseline.
+    records = _seconds_before_bundle(120)
+    for record in records[-30:]:
+        record.update(event_type="warning", context="High fragmentation: 40.0%")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert not _OOM_EVENT_FIELDS & set(result.excluded_fields)
+    ranked = {row.field: row.score for row in result.fields}
+    assert _OOM_EVENT_FIELDS <= set(ranked)
+    assert ranked["event_type"] > 0
+
+
 def test_compare_unknown_fingerprint_warns_without_fields(tmp_path: Path) -> None:
     path = tmp_path / "track.json"
     _write_json_events(path, _comparison_records("session-a", count=3))

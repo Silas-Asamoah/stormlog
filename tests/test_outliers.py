@@ -342,6 +342,21 @@ def test_issue_defining_fields_follow_fingerprint_dimensions(
     assert set(expected) <= set(ELIGIBLE_FIELDS)
 
 
+@pytest.mark.parametrize(
+    ("event_hits", "expected"),
+    [
+        (False, ("backend",)),
+        (True, ("event_type", "backend", "severity", "is_alert", "context")),
+    ],
+)
+def test_oom_issue_from_error_events_leaves_out_what_they_share(
+    event_hits: bool, expected: tuple[str, ...]
+) -> None:
+    dimensions = {"backend": "cuda", "reason": "torch.cuda.OutOfMemoryError"}
+    assert issue_defining_fields("oom", dimensions, event_hits=event_hits) == expected
+    assert issue_defining_fields("alert", {}, event_hits=event_hits) == ("is_alert",)
+
+
 def test_excluded_fields_are_listed_and_requested_ones_warn() -> None:
     selection = _events(40, event_type="warning", reserved=900)
     baseline = _events(40, reserved=150)

@@ -172,6 +172,15 @@ ISSUE_DIMENSION_FIELDS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
 }
 ISSUE_KIND_FIELDS: Mapping[str, tuple[str, ...]] = {"alert": ("is_alert",)}
 
+# An OOM issue found from OOM error events has those error events as its
+# hits, each carrying the out-of-memory message, so the event type, alert
+# flag, severity and message are the same on every hit. Hits from a
+# flight-recorder bundle are the ordinary samples before the dump, where
+# these fields still vary, so they apply only when some hit is an event.
+ISSUE_EVENT_HIT_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "oom": ("event_type", "is_alert", "severity", "context"),
+}
+
 # The raw counters each derived numeric field is computed from. A collector
 # that reports a counter as partial leaves these derived fields missing too.
 _DERIVED_FIELD_INPUTS: Mapping[str, tuple[str, ...]] = {
@@ -1022,7 +1031,9 @@ def _size_warnings(
     return warnings
 
 
-def issue_defining_fields(kind: str, dimensions: Mapping[str, Any]) -> tuple[str, ...]:
+def issue_defining_fields(
+    kind: str, dimensions: Mapping[str, Any], *, event_hits: bool = False
+) -> tuple[str, ...]:
     """Return the eligible fields a grouped issue's fingerprint determines.
 
     Every hit of an issue shares its kind and fingerprint dimensions, so the
@@ -1034,11 +1045,17 @@ def issue_defining_fields(kind: str, dimensions: Mapping[str, Any]) -> tuple[str
     Args:
         kind: The issue kind, such as ``alert`` or ``oom``.
         dimensions: The fingerprint dimensions of the issue.
+        event_hits: Whether any hit of the issue is a telemetry event itself
+            rather than a flight-recorder bundle. An OOM issue found from
+            OOM error events then also fixes the fields in
+            :data:`ISSUE_EVENT_HIT_FIELDS`.
 
     Returns:
         The fields to leave out, in eligible-field order.
     """
     defined = set(ISSUE_KIND_FIELDS.get(kind, ()))
+    if event_hits:
+        defined.update(ISSUE_EVENT_HIT_FIELDS.get(kind, ()))
     for dimension, names in ISSUE_DIMENSION_FIELDS.get(kind, {}).items():
         if dimension in dimensions:
             defined.update(names)
@@ -1286,6 +1303,7 @@ __all__ = [
     "DEFAULT_NEIGHBOR_WINDOW_NS",
     "ELIGIBLE_FIELDS",
     "ISSUE_DIMENSION_FIELDS",
+    "ISSUE_EVENT_HIT_FIELDS",
     "ISSUE_KIND_FIELDS",
     "MISSING_VALUE",
     "NUMERIC_FIELDS",

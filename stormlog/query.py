@@ -902,10 +902,15 @@ class QueryStore:
                 f"{split.unmatched_hits} of {split.hit_count} issue hits matched "
                 "no telemetry event"
             )
+        event_hits = any(
+            link.source_kind != "oom_bundle" for link in issues[0].evidence
+        )
         return (
             split.selection,
             split.baseline,
-            issue_defining_fields(fingerprint.kind, fingerprint.dimensions),
+            issue_defining_fields(
+                fingerprint.kind, fingerprint.dimensions, event_hits=event_hits
+            ),
         )
 
     def list_issues(
