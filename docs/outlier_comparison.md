@@ -34,6 +34,13 @@ peaks and counts, not the value distributions a comparison needs.
 | `session` | events of `--session` | events of each `--baseline-session`, or of every other loaded session; `--job-id` narrows both |
 | `fingerprint` | events behind one grouped issue from `stormlog query issues` | other events of the same session within `--window-ns` (default 60 s) of an issue hit |
 
+Each scope takes only the selection flags in its row, plus `--job-id`, which
+narrows every scope. A selection flag the scope does not use, such as `--rank`
+in session scope or `--window-ns` outside fingerprint scope, is a usage error
+(exit 2) rather than a filter that is silently ignored. The result's
+`criteria` echo only what was applied: the selection flags given, the
+neighbor window in fingerprint scope, and the tuning.
+
 ### Events Behind An Issue
 
 Most issue hits are telemetry events themselves (an alert, an OOM error
@@ -185,7 +192,9 @@ either side has fewer than `--min-events` events (default 30), every field is
 marked `low` confidence with `small_selection` or `small_baseline`, and a
 warning says so. A numeric field present in fewer than `--min-events` rows on
 either side gets `sparse_field`. An empty side yields no fields and a warning,
-not an error, as with other empty queries. Widen the window, drop a filter, or
+not an error, as with other empty queries; the warning names the filter that
+matched nothing, such as `no events have rank 7` or
+`no events in session run-42`. Widen the window, drop a filter, or
 use session scope with more baseline sessions to raise support.
 
 **Sparse data.** Fields absent from both sides are listed under `skipped` as

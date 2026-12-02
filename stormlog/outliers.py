@@ -171,6 +171,26 @@ _REQUIRED_SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
     "fingerprint": ("fingerprint_id",),
 }
 
+# The selection arguments each scope applies. Any other selection argument
+# would be ignored by the split, so it is rejected instead of echoed back as
+# if it had narrowed the comparison.
+SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
+    "rank": ("rank", "session_id", "job_id"),
+    "window": ("session_id", "rank", "time_start_ns", "time_end_ns", "job_id"),
+    "session": ("session_id", "baseline_session_ids", "job_id"),
+    "fingerprint": ("fingerprint_id", "window_ns", "job_id"),
+}
+_SELECTION_ARGUMENTS: tuple[str, ...] = (
+    "session_id",
+    "job_id",
+    "rank",
+    "time_start_ns",
+    "time_end_ns",
+    "baseline_session_ids",
+    "fingerprint_id",
+    "window_ns",
+)
+
 
 @dataclass(frozen=True)
 class ComparisonFilter:
@@ -183,7 +203,8 @@ class ComparisonFilter:
     ``baseline_session_ids``, or every other session (within ``job_id``) when
     that is empty. ``fingerprint`` selects the events behind the grouped issue
     ``fingerprint_id`` against the events of the same session within
-    ``window_ns`` of a hit.
+    ``window_ns`` (default 60 s) of a hit. A selection argument the scope does
+    not use (see ``SCOPE_ARGUMENTS``) raises ``ValueError``.
 
     ``fields`` restricts the comparison to some eligible fields,
     ``max_values`` is the distinct-value count above which a categorical field
@@ -200,7 +221,7 @@ class ComparisonFilter:
     time_end_ns: int | None = None
     baseline_session_ids: tuple[str, ...] = ()
     fingerprint_id: str | None = None
-    window_ns: int = DEFAULT_NEIGHBOR_WINDOW_NS
+    window_ns: int | None = None
     fields: tuple[str, ...] = ()
     max_values: int = DEFAULT_MAX_VALUES
     min_events: int = DEFAULT_MIN_EVENTS
@@ -226,18 +247,54 @@ class ComparisonFilter:
             limit=self.limit,
         )
 
+    @property
+    def neighbor_window_ns(self) -> int:
+        """Return ``window_ns``, or its default when it was not set."""
+        return DEFAULT_NEIGHBOR_WINDOW_NS if self.window_ns is None else self.window_ns
+
+    def applied_criteria(self) -> dict[str, Any]:
+        """Return the arguments the comparison applies, to echo in its result.
+
+        Selection arguments the scope uses are listed when set, and the
+        neighbor window always in fingerprint scope. ``max_values`` and
+        ``min_events`` are always listed, ``fields`` and ``limit`` when set.
+        """
+        criteria: dict[str, Any] = {"scope": self.scope}
+        for name in SCOPE_ARGUMENTS[self.scope]:
+            value = getattr(self, name)
+            if value is not None and value != ():
+                criteria[name] = list(value) if isinstance(value, tuple) else value
+        if self.scope == "fingerprint":
+            criteria["window_ns"] = self.neighbor_window_ns
+        if self.fields:
+            criteria["fields"] = list(self.fields)
+        criteria["max_values"] = self.max_values
+        criteria["min_events"] = self.min_events
+        if self.limit is not None:
+            criteria["limit"] = self.limit
+        return criteria
+
+    def _unused_arguments(self) -> list[str]:
+        return [
+            name
+            for name in _SELECTION_ARGUMENTS
+            if name not in SCOPE_ARGUMENTS[self.scope]
+            and getattr(self, name) not in (None, ())
+        ]
+
     def _validate_scope_arguments(self) -> None:
+        unused = self._unused_arguments()
+        if unused:
+            raise ValueError(f"{self.scope} scope does not use {', '.join(unused)}")
         if (
             self.time_start_ns is not None
             and self.time_end_ns is not None
             and self.time_start_ns >= self.time_end_ns
         ):
             raise ValueError("time_start_ns must be earlier than time_end_ns")
-        if self.baseline_session_ids and self.scope != "session":
-            raise ValueError("baseline sessions only apply to session scope")
         if self.session_id is not None and self.session_id in self.baseline_session_ids:
             raise ValueError("the selected session cannot also be a baseline session")
-        if self.window_ns <= 0:
+        if self.window_ns is not None and self.window_ns <= 0:
             raise ValueError("window_ns must be > 0")
 
 
@@ -380,6 +437,82 @@ class ComparisonResult:
             "excluded_fields": list(self.excluded_fields),
             "warnings": list(self.warnings),
         }
+
+
+def empty_side_reasons(
+    filters: ComparisonFilter,
+    selection: Sequence[TelemetryEvent],
+    baseline: Sequence[TelemetryEvent],
+) -> dict[str, str]:
+    """Name the filter that left each empty side of a comparison empty.
+
+    Covers the ``rank``, ``window`` and ``session`` scopes; fingerprint scope
+    reports unmatched issue hits itself.
+
+    Returns:
+        A reason per empty side, keyed ``selection`` or ``baseline``.
+    """
+    if filters.scope == "fingerprint" or (selection and baseline):
+        return {}
+    where = _limits_label(filters)
+    if not selection and not baseline and filters.scope != "session":
+        # Both sides come from one pool of events, and nothing passed its limits.
+        reason = f"no events{where}"
+        return {"selection": reason, "baseline": reason}
+    reasons = dict(
+        zip(("selection", "baseline"), _SIDE_REASONS[filters.scope](filters, where))
+    )
+    if selection:
+        del reasons["selection"]
+    if baseline:
+        del reasons["baseline"]
+    return reasons
+
+
+def _limits_label(filters: ComparisonFilter) -> str:
+    parts = []
+    if filters.session_id is not None and filters.scope != "session":
+        parts.append(f" in session {filters.session_id}")
+    if filters.rank is not None and filters.scope == "window":
+        parts.append(f" of rank {filters.rank}")
+    if filters.job_id is not None:
+        parts.append(f" with job_id {filters.job_id}")
+    return "".join(parts)
+
+
+def _rank_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    return (
+        f"no events have rank {filters.rank}{where}",
+        f"no events have a rank other than {filters.rank}{where}",
+    )
+
+
+def _window_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    span = f"[{filters.time_start_ns}, {filters.time_end_ns})"
+    return (
+        f"no events{where} fall in {span}",
+        f"every event{where} falls in {span}",
+    )
+
+
+def _session_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    if filters.baseline_session_ids:
+        baseline = (
+            f"no events in baseline sessions "
+            f"{', '.join(filters.baseline_session_ids)}{where}"
+        )
+    else:
+        baseline = f"no session other than {filters.session_id} has events{where}"
+    return f"no events in session {filters.session_id}{where}", baseline
+
+
+_SIDE_REASONS: Mapping[
+    ComparisonScope, Callable[[ComparisonFilter, str], tuple[str, str]]
+] = {
+    "rank": _rank_reasons,
+    "window": _window_reasons,
+    "session": _session_reasons,
+}
 
 
 def split_events(
@@ -682,6 +815,7 @@ def compare_events(
     criteria: Mapping[str, Any] | None = None,
     warnings: Sequence[str] = (),
     excluded_fields: Sequence[str] = (),
+    empty_reasons: Mapping[str, str] | None = None,
 ) -> ComparisonResult:
     """Rank the fields whose distributions differ most between two event sets.
 
@@ -702,6 +836,9 @@ def compare_events(
         excluded_fields: Further fields not to compare, beyond those the
             scope defines; fingerprint scope passes the fields that define
             the compared issue (see :func:`issue_defining_fields`).
+        empty_reasons: Why a side is empty, keyed ``selection`` or
+            ``baseline``, added to its warning (see
+            :func:`empty_side_reasons`).
 
     Returns:
         The ranked comparison. Either side being empty yields no fields and
@@ -716,7 +853,7 @@ def compare_events(
     excluded = _excluded_fields(scope, excluded_fields)
     all_warnings = (
         list(warnings)
-        + _size_warnings(len(selection), len(baseline), min_events)
+        + _size_warnings(len(selection), len(baseline), min_events, empty_reasons)
         + _excluded_request_warnings(fields, excluded)
     )
     ranked: list[FieldComparison] = []
@@ -762,11 +899,18 @@ def _validate_tuning(
         raise ValueError("limit must be >= 0")
 
 
-def _size_warnings(selected: int, baseline: int, min_events: int) -> list[str]:
+def _size_warnings(
+    selected: int,
+    baseline: int,
+    min_events: int,
+    empty_reasons: Mapping[str, str] | None,
+) -> list[str]:
     warnings: list[str] = []
     for side, count in (("selection", selected), ("baseline", baseline)):
+        reason = (empty_reasons or {}).get(side)
         if count == 0:
-            warnings.append(f"{side} has no events; nothing to compare")
+            detail = f" ({reason})" if reason else ""
+            warnings.append(f"{side} has no events{detail}; nothing to compare")
         elif count < min_events:
             warnings.append(
                 f"{side} has {count} events, fewer than min_events={min_events}; "
@@ -1041,6 +1185,7 @@ __all__ = [
     "ISSUE_KIND_FIELDS",
     "MISSING_VALUE",
     "NUMERIC_FIELDS",
+    "SCOPE_ARGUMENTS",
     "SCOPE_DEFINING_FIELDS",
     "TOP_VALUE_COUNT",
     "ComparisonFilter",
@@ -1057,6 +1202,7 @@ __all__ = [
     "compare_events",
     "describe_difference",
     "describe_events",
+    "empty_side_reasons",
     "issue_defining_fields",
     "ks_statistic",
     "split_events",

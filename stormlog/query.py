@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -45,6 +45,7 @@ from .outliers import (
     ComparisonResult,
     IssueHit,
     compare_events,
+    empty_side_reasons,
     issue_defining_fields,
     split_events,
     split_fingerprint_events,
@@ -867,12 +868,9 @@ class QueryStore:
             max_values=filters.max_values,
             min_events=filters.min_events,
             limit=filters.limit,
-            criteria={
-                key: value
-                for key, value in asdict(filters).items()
-                if value is not None and value != ()
-            },
+            criteria=filters.applied_criteria(),
             warnings=warnings,
+            empty_reasons=empty_side_reasons(filters, selection, baseline),
         )
 
     def _fingerprint_split(
@@ -893,8 +891,11 @@ class QueryStore:
                 for event in events
                 if filters.job_id is None or event.job_id == filters.job_id
             ],
-            [_issue_hit(link, filters.window_ns) for link in issues[0].evidence],
-            window_ns=filters.window_ns,
+            [
+                _issue_hit(link, filters.neighbor_window_ns)
+                for link in issues[0].evidence
+            ],
+            window_ns=filters.neighbor_window_ns,
         )
         if split.unmatched_hits:
             warnings.append(

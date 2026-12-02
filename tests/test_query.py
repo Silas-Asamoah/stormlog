@@ -1774,7 +1774,6 @@ def test_compare_rank_scope_reads_sink_events(tmp_path: Path) -> None:
         "scope": "rank",
         "session_id": "session-a",
         "rank": 1,
-        "window_ns": query_api.ComparisonFilter(scope="rank", rank=0).window_ns,
         "max_values": 50,
         "min_events": 30,
     }
