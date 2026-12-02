@@ -783,6 +783,30 @@ def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
     assert [event.timestamp_ns for event in split.baseline] == [70]
 
 
+def test_split_fingerprint_events_span_keeps_to_the_hit_rank() -> None:
+    events = [_event(timestamp_ns=ts, rank=rank) for ts in (40, 50) for rank in (0, 1)]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 55, rank=1, span=(40, 51))], window_ns=1
+    )
+    assert [(event.rank, event.timestamp_ns) for event in split.selection] == [
+        (1, 40),
+        (1, 50),
+    ]
+    assert [(event.rank, event.timestamp_ns) for event in split.baseline] == [
+        (0, 40),
+        (0, 50),
+    ]
+
+
+def test_split_fingerprint_events_span_end_is_exclusive() -> None:
+    events = [_event(timestamp_ns=ts) for ts in (39, 40, 49, 50)]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 49, span=(40, 50))], window_ns=1
+    )
+    assert [event.timestamp_ns for event in split.selection] == [40, 49]
+    assert [event.timestamp_ns for event in split.baseline] == [39, 50]
+
+
 def test_split_fingerprint_events_span_ignores_event_order() -> None:
     # Span matching searches each session's events by time, so events loaded
     # out of order, or interleaved with another session, must not matter.

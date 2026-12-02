@@ -1977,6 +1977,20 @@ def test_compare_oom_bundle_issue_prefers_the_events_it_captured(
     assert result.baseline.event_count == 62
 
 
+def test_compare_oom_bundle_issue_skips_captured_events_of_other_sessions(
+    tmp_path: Path,
+) -> None:
+    # A bundle may hold events of other sessions; only those of its own
+    # session name the issue's events, even where the timestamps coincide.
+    records = _seconds_before_bundle(120)
+    other = dict(records[20], session_id="session-other")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records, [other, *records[-3:]])
+
+    assert result.selection.event_count == 3
+    assert result.selection.start_ns == records[-3]["timestamp_ns"]
+
+
 def test_compare_oom_bundle_issue_reaches_from_the_events_in_telemetry(
     tmp_path: Path,
 ) -> None:
