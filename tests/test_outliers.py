@@ -146,6 +146,88 @@ def test_missing_values_drive_numeric_score() -> None:
     assert "sparse_field" in reserved.reasons
 
 
+def test_a_field_that_does_not_differ_shows_only_its_medians() -> None:
+    # Neither the values nor the missing ratios differ, so the missing
+    # ratios explain nothing and are left out.
+    row = FieldComparison(
+        field="allocator_reserved_bytes",
+        kind="numeric",
+        score=0.0,
+        confidence="high",
+        reasons=(),
+        selection_present=40,
+        baseline_present=40,
+        selection_missing_ratio=0.0,
+        baseline_missing_ratio=0.0,
+        selection_median=150.0,
+        baseline_median=150.0,
+        statistic=0.0,
+    )
+    assert describe_difference(row) == "median 150.00 B vs 150.00 B"
+
+
+@pytest.mark.parametrize(
+    ("statistic", "expected"),
+    [
+        (0.5 + 1e-12, "median 150.00 B vs 150.00 B; missing 50% vs 0%"),
+        (0.5 - 1e-12, "median 150.00 B vs 150.00 B; missing 50% vs 0%"),
+        (0.5 + 1e-6, "median 150.00 B vs 150.00 B"),
+        (0.5 - 1e-6, "missing 50% vs 0%"),
+    ],
+)
+def test_describe_difference_near_a_tie(statistic: float, expected: str) -> None:
+    # Floating-point noise within 1e-9 counts as a tie; beyond it, whichever
+    # earned the score is shown alone.
+    row = FieldComparison(
+        field="allocator_reserved_bytes",
+        kind="numeric",
+        score=max(statistic, 0.5),
+        confidence="high",
+        reasons=(),
+        selection_present=20,
+        baseline_present=40,
+        selection_missing_ratio=0.5,
+        baseline_missing_ratio=0.0,
+        selection_median=150.0,
+        baseline_median=150.0,
+        statistic=statistic,
+    )
+    assert describe_difference(row) == expected
+
+
+def test_score_from_missing_values_is_described_as_missing_ratios() -> None:
+    selection = _events(20, reserved=None) + _events(20, reserved=150)
+    baseline = _events(40, reserved=150)
+    reserved = _field(
+        compare_events(selection, baseline, scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert describe_difference(reserved) == "missing 50% vs 0%"
+    assert reserved.statistic == 0.0
+    assert reserved.as_dict()["statistic"] == 0.0
+
+
+def test_larger_value_score_shows_medians_and_a_tie_shows_both() -> None:
+    selection = _events(20, reserved=None) + _events(20, reserved=900)
+    baseline = _events(40, reserved=150)
+    reserved = _field(
+        compare_events(selection, baseline, scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert (reserved.statistic, reserved.missing_delta) == (1.0, 0.5)
+    assert describe_difference(reserved) == "median 900.00 B vs 150.00 B"
+    tied = _events(20, reserved=None) + _events(10, reserved=900)
+    tied += _events(10, reserved=150)
+    row = _field(
+        compare_events(tied, _events(40, reserved=150), scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert describe_difference(row) == (
+        "median 525.00 B vs 150.00 B; missing 50% vs 0%"
+    )
+    assert row.statistic == pytest.approx(row.missing_delta) == pytest.approx(0.5)
+
+
 def test_missing_categorical_value_is_its_own_category() -> None:
     selection = _events(40)
     baseline = _events(40, metadata={"collector_health_status": "healthy"})

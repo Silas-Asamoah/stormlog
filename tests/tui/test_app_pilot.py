@@ -1,6 +1,8 @@
 import asyncio
 import builtins
 import math
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,47 @@ pytestmark = pytest.mark.tui_pilot
 
 def _log_text(log: RichLog) -> str:
     return "\n".join(line.text for line in log.lines)
+
+
+def _compare_entries(app: GPUMemoryProfilerTUI) -> int:
+    return sum(
+        1 for line in app.diagnostics_log.lines if line.text.strip() == "Compare"
+    )
+
+
+async def _wait_for_compare_entries(
+    pilot: Any, app: GPUMemoryProfilerTUI, count: int, timeout_s: float = 30.0
+) -> None:
+    """Wait until the diagnostics log holds ``count`` Compare entries.
+
+    A comparison runs in a worker thread that ``pilot.pause()`` does not wait
+    for, and writes its Compare entry when it finishes.
+    """
+    deadline = time.monotonic() + timeout_s
+    while _compare_entries(app) < count:
+        assert time.monotonic() < deadline, "the comparison never finished"
+        await pilot.pause(0.01)
+
+
+async def _click_compare_button(pilot: Any, app: GPUMemoryProfilerTUI) -> None:
+    """Click Compare Rank once the button takes clicks again.
+
+    A button ignores clicks while it shows its pressed effect, for 0.2 s
+    after the previous click, so a click sent sooner would be lost.
+    """
+    button = app.query_one("#btn-diag-compare-rank")
+    deadline = time.monotonic() + 30
+    while button.has_class("-active"):
+        assert time.monotonic() < deadline, "the button stayed pressed"
+        await pilot.pause(0.02)
+    await pilot.click("#btn-diag-compare-rank")
+
+
+async def _click_compare(pilot: Any, app: GPUMemoryProfilerTUI) -> None:
+    """Click Compare Rank and wait until that comparison has been logged."""
+    count = _compare_entries(app) + 1
+    await _click_compare_button(pilot, app)
+    await _wait_for_compare_entries(pilot, app, count)
 
 
 def _tab_labels(app: GPUMemoryProfilerTUI) -> list[str]:
@@ -321,8 +364,7 @@ def test_diagnostics_compare_rank_ranks_fields_against_other_ranks() -> None:
             app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
             await pilot.pause()
 
-            await pilot.click("#btn-diag-compare-rank")
-            await pilot.pause()
+            await _click_compare(pilot, app)
             assert "select a rank row first" in _log_text(app.diagnostics_log)
 
             session = _StubTrackerSession()
@@ -335,8 +377,7 @@ def test_diagnostics_compare_rank_ranks_fields_against_other_ranks() -> None:
             await pilot.pause()
             app._diagnostics_active_rank = 1
 
-            await pilot.click("#btn-diag-compare-rank")
-            await pilot.pause()
+            await _click_compare(pilot, app)
 
             table = app.diagnostics_compare_table
             fields = [table.get_row_at(index)[0] for index in range(table.row_count)]
@@ -345,6 +386,264 @@ def test_diagnostics_compare_rank_ranks_fields_against_other_ranks() -> None:
             diagnostics_text = _log_text(app.diagnostics_log)
             assert "Rank 1: 3 events vs 3 from ranks 0." in diagnostics_text
             assert "every field is low confidence" in diagnostics_text
+
+    asyncio.run(scenario())
+
+
+def test_diagnostics_compare_table_shows_missing_and_empty_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            table = app.diagnostics_compare_table
+            labels = [str(column.label) for column in table.columns.values()]
+            assert labels[-1] == "Missing"
+
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            app._diagnostics_active_rank = 1
+            await _click_compare(pilot, app)
+            rows = [table.get_row_at(index) for index in range(table.row_count)]
+            assert all(row[-1] == "0% vs 0%" for row in rows)
+
+            # The rank filter hides rank 0, so the reason names the ranks
+            # shown rather than claiming no other rank has events.
+            app._diagnostics_selected_ranks = {1}
+            await _click_compare(pilot, app)
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert cells[0] == "Comparison ran; no fields to rank."
+            assert (
+                "baseline has no events (no events among the ranks shown have a "
+                "rank other than 1); nothing to compare"
+            ) in cells
+
+            app._diagnostics_selected_ranks = None
+            app._diagnostics_events = [
+                event for event in app._diagnostics_events if event.rank == 1
+            ]
+            await _click_compare(pilot, app)
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert (
+                "baseline has no events (no events have a rank other than 1); "
+                "nothing to compare"
+            ) in cells
+
+            def _fail(events: list[Any], rank: int, rank_filtered: bool) -> Any:
+                raise ValueError("bad comparison input")
+
+            monkeypatch.setattr(appmod, "_compare_rank_with_rest", _fail)
+            await _click_compare(pilot, app)
+            assert table.get_row_at(0)[4] == "Comparison failed: bad comparison input"
+            assert "Comparison failed: bad comparison input" in _log_text(
+                app.diagnostics_log
+            )
+
+    asyncio.run(scenario())
+
+
+def test_diagnostics_compare_shows_the_latest_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The comparison of rank 1 is held until released; a click comparing
+    # rank 0 in the meantime must show at once and must not be overwritten
+    # when the held comparison finishes.
+    release = threading.Event()
+    held_done = threading.Event()
+    compare_rank = appmod._compare_rank_with_rest
+
+    def _held_for_rank_1(events: list[Any], rank: int, rank_filtered: bool) -> Any:
+        if rank != 1:
+            return compare_rank(events, rank, rank_filtered)
+        try:
+            release.wait(timeout=10)
+            return compare_rank(events, rank, rank_filtered)
+        finally:
+            held_done.set()
+
+    monkeypatch.setattr(appmod, "_compare_rank_with_rest", _held_for_rank_1)
+
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            count = _compare_entries(app)
+
+            app._diagnostics_active_rank = 1
+            started = time.monotonic()
+            try:
+                await _click_compare_button(pilot, app)
+                app._diagnostics_active_rank = 0
+                await _click_compare_button(pilot, app)
+                await _wait_for_compare_entries(pilot, app, count + 1, timeout_s=5)
+                assert time.monotonic() - started < 5
+            finally:
+                release.set()
+            deadline = time.monotonic() + 30
+            while not held_done.is_set():
+                assert time.monotonic() < deadline, "the held comparison never ended"
+                await pilot.pause(0.02)
+            for _ in range(10):
+                await pilot.pause(0.02)
+
+            text = _log_text(app.diagnostics_log)
+            assert _compare_entries(app) == count + 1
+            assert "Rank 0: 3 events vs 3 from ranks 1." in text
+            assert "Rank 1:" not in text
+
+    asyncio.run(scenario())
+
+
+def test_diagnostics_clear_drops_a_running_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Loading a source with no events clears the views while a comparison of
+    # the old events is held; it must not fill the cleared table afterwards.
+    release = threading.Event()
+    held_done = threading.Event()
+    compare_rank = appmod._compare_rank_with_rest
+
+    def _held(events: list[Any], rank: int, rank_filtered: bool) -> Any:
+        try:
+            release.wait(timeout=10)
+            return compare_rank(events, rank, rank_filtered)
+        finally:
+            held_done.set()
+
+    monkeypatch.setattr(appmod, "_compare_rank_with_rest", _held)
+
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            count = _compare_entries(app)
+            app._diagnostics_active_rank = 1
+            try:
+                await _click_compare_button(pilot, app)
+                session.telemetry_events = []
+                await pilot.click("#btn-diag-load-live")
+                await pilot.pause()
+                assert not app._diagnostics_events
+            finally:
+                release.set()
+            deadline = time.monotonic() + 30
+            while not held_done.is_set():
+                assert time.monotonic() < deadline, "the held comparison never ended"
+                await pilot.pause(0.02)
+            for _ in range(10):
+                await pilot.pause(0.02)
+
+            assert _compare_entries(app) == count
+            assert "Rank 1:" not in _log_text(app.diagnostics_log)
+            table = app.diagnostics_compare_table
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert not any("events" in str(cell) for cell in cells)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["load", "refresh", "rank-filter"])
+def test_diagnostics_change_drops_a_running_comparison(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # A comparison of rank 1 is held while the shown data changes and events
+    # remain: new events are loaded, the live view is refreshed, or a rank
+    # filter hides rank 0, which the comparison used as its baseline. The
+    # held comparison describes data no longer shown and must write nothing.
+    started = threading.Event()
+    release = threading.Event()
+    held_done = threading.Event()
+    compare_rank = appmod._compare_rank_with_rest
+
+    def _held(events: list[Any], rank: int, rank_filtered: bool) -> Any:
+        started.set()
+        try:
+            release.wait(timeout=10)
+            return compare_rank(events, rank, rank_filtered)
+        finally:
+            held_done.set()
+
+    monkeypatch.setattr(appmod, "_compare_rank_with_rest", _held)
+
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            count = _compare_entries(app)
+            app._diagnostics_active_rank = 1
+            try:
+                await _click_compare_button(pilot, app)
+                deadline = time.monotonic() + 30
+                while not started.is_set():
+                    assert time.monotonic() < deadline, "the comparison never started"
+                    await pilot.pause(0.02)
+                session.telemetry_events = [
+                    _make_event(rank, 10.0 + index)
+                    for rank in (0, 1)
+                    for index in range(5)
+                ]
+                if change == "load":
+                    await pilot.click("#btn-diag-load-live")
+                elif change == "refresh":
+                    await pilot.click("#btn-diag-refresh")
+                else:
+                    app.diagnostics_rank_filter_input.value = "1"
+                    await pilot.click("#btn-diag-apply-filter")
+                await pilot.pause()
+                assert app._diagnostics_events
+            finally:
+                release.set()
+            deadline = time.monotonic() + 30
+            while not held_done.is_set():
+                assert time.monotonic() < deadline, "the held comparison never ended"
+                await pilot.pause(0.02)
+            for _ in range(10):
+                await pilot.pause(0.02)
+
+            assert _compare_entries(app) == count
+            assert "Rank 1:" not in _log_text(app.diagnostics_log)
+            table = app.diagnostics_compare_table
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert not any("events" in str(cell) for cell in cells)
 
     asyncio.run(scenario())
 
