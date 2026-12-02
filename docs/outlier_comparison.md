@@ -113,9 +113,13 @@ states how much data supports it.
 | Numeric | `allocator_allocated_bytes`, `allocator_reserved_bytes`, `allocator_active_bytes`, `allocator_inactive_bytes`, `allocator_change_bytes`, `device_used_bytes`, `device_free_bytes`, `hidden_gap_bytes`, `allocator_gap_bytes`, `utilization_ratio`, `fragmentation_ratio`, `allocator_cache_ratio`, `collector_consecutive_failures` |
 
 `backend` and `severity` use the same normalization as
-[issue fingerprints](issue_fingerprinting.md). `collector_last_error_stem` is
-the collector's last error reduced to its stable stem, with numbers and hex
-removed. `hidden_gap_bytes` is `device_used_bytes - allocator_reserved_bytes`,
+[issue fingerprints](issue_fingerprinting.md). Free text is reduced to a stable
+form before values are counted, with the same rules: it is lowercased and
+every number and hex token is replaced by `<num>` or `<hex>`. `context` keeps
+the rest of the message, so `High fragmentation: 40.1%` and
+`High fragmentation: 38.7%` both count as `high fragmentation: <num>`.
+`collector_last_error_stem` is the collector's last error reduced further to
+its stem, the text before the first colon or line break. `hidden_gap_bytes` is `device_used_bytes - allocator_reserved_bytes`,
 as in the rollups and the hidden-gap summary; the ratio fields come from
 `stormlog.derived_fields`.
 
@@ -254,8 +258,10 @@ only shows fields that can separate the two sets.
 `--max-values` distinct values (default 50) is skipped as `high_cardinality`
 instead of being scored: with that many values almost every value is rare on
 both sides, and the distance between two scatters of rare values measures
-sampling noise more than a real difference. Free-text errors are stemmed
-before counting for the same reason.
+sampling noise more than a real difference. Free text (`context` and the
+collector's last error) has its numbers and hex replaced before counting for
+the same reason, so a message that embeds a measurement is one value, not one
+per measurement.
 
 **Degraded sessions.** A degraded collector usually drops counters rather
 than reporting wrong ones. Missing values stay visible (as `(missing)` for

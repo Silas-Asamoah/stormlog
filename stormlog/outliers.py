@@ -33,7 +33,7 @@ import numpy as np
 from .correlation import DEFAULT_CORRELATION_WINDOW_NS
 from .derived_fields import DerivedFields, compute_event_fields
 from .formatting import format_bytes
-from .issues import normalized_error_stem
+from .issues import normalize_text_dimension, normalized_error_stem
 from .telemetry import TelemetryEvent
 from .telemetry_classification import event_backend, event_severity, is_alert_event
 
@@ -69,6 +69,13 @@ def _collector_error_stem(event: TelemetryEvent, _derived: DerivedFields) -> obj
     return None if error is None else normalized_error_stem(error)
 
 
+def _context_text(event: TelemetryEvent, _derived: DerivedFields) -> object:
+    # Alert contexts embed measurements ("High fragmentation: 40.1%"), so
+    # raw text gives almost every alert its own value. Numbers and hex are
+    # replaced as in issue fingerprints, keeping the rest of the message.
+    return None if event.context is None else normalize_text_dimension(event.context)
+
+
 def _hidden_gap_bytes(event: TelemetryEvent, _derived: DerivedFields) -> object:
     if event.device_used_bytes is None or event.allocator_reserved_bytes is None:
         return None
@@ -84,7 +91,7 @@ _CATEGORICAL_FIELDS: Mapping[str, _FieldExtractor] = {
     "collector_health_status": _metadata_value("collector_health_status"),
     "collector_last_error_stem": _collector_error_stem,
     "is_degraded_collector": _derived("is_degraded_collector"),
-    "context": _attribute("context"),
+    "context": _context_text,
     "host": _attribute("host"),
     "device_id": _attribute("device_id"),
     "rank": _attribute("rank"),
