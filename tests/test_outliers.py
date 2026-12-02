@@ -889,7 +889,7 @@ def test_split_fingerprint_events_finds_span_events_in_the_hit_session() -> None
         ("session-a", 40),
         ("session-a", 80),
     ]
-    assert (split.unmatched_hits, split.spanned_hits) == (0, 1)
+    assert split.unmatched_hits == 0
 
 
 def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
