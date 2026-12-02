@@ -509,6 +509,76 @@ def test_query_compare_scope_without_required_flags_is_usage_error(
     )
 
 
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["session", "--session", "s", "--rank", "1"],
+            "session scope does not use rank",
+        ),
+        (
+            [
+                "session",
+                "--session",
+                "s",
+                "--time-start-ns",
+                "10",
+                "--time-end-ns",
+                "20",
+            ],
+            "session scope does not use time_start_ns, time_end_ns",
+        ),
+        (
+            ["rank", "--rank", "1", "--window-ns", "5"],
+            "rank scope does not use window_ns",
+        ),
+        (
+            ["fingerprint", "--fingerprint-id", "x", "--session", "s"],
+            "fingerprint scope does not use session_id",
+        ),
+        (
+            ["rank", "--rank", "1", "--baseline-session", "b"],
+            "rank scope does not use baseline_session_ids",
+        ),
+    ],
+)
+def test_query_compare_rejects_flags_its_scope_ignores(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    message: str,
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=1)
+
+    assert query_main(["compare", argv[0], str(path), *argv[1:]]) == 2
+
+    assert message in capsys.readouterr().err
+
+
+def test_query_compare_json_echoes_only_applied_criteria(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path)
+
+    argv = ["compare", "rank", str(path), "--rank", "7", "--json"]
+    assert query_main(argv) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["criteria"] == {
+        "scope": "rank",
+        "rank": 7,
+        "max_values": 50,
+        "min_events": 30,
+    }
+    assert (
+        "selection has no events (no events have rank 7); nothing to compare"
+        in payload["warnings"]
+    )
+
+
 def test_query_compare_rejects_csv_and_unknown_fields(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

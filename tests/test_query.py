@@ -1774,7 +1774,6 @@ def test_compare_rank_scope_reads_sink_events(tmp_path: Path) -> None:
         "scope": "rank",
         "session_id": "session-a",
         "rank": 1,
-        "window_ns": query_api.ComparisonFilter(scope="rank", rank=0).window_ns,
         "max_values": 50,
         "min_events": 30,
     }
@@ -2014,6 +2013,97 @@ def test_compare_oom_bundle_issue_prefers_the_events_it_captured(
     assert result.selection.event_count == 3
     assert result.selection.end_ns == records[-3]["timestamp_ns"]
     assert result.baseline.event_count == 62
+
+
+def test_compare_oom_bundle_issue_says_why_the_baseline_is_empty(
+    tmp_path: Path,
+) -> None:
+    # Every event of the session lies in the 60 s before the dump, so the
+    # span takes them all; a 10 s window leaves the earlier ones to compare.
+    records = _seconds_before_bundle(60)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (60, 0)
+    assert (
+        "baseline has no events (every event within window_ns=60000000000 of "
+        "the issue lies in the span before its OOM bundle and was selected; a "
+        "smaller --window-ns shortens the span and leaves the earlier events "
+        "as the baseline); nothing to compare"
+    ) in result.warnings
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    narrow = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=10_000_000_000,
+        )
+    )
+    assert (narrow.selection.event_count, narrow.baseline.event_count) == (11, 10)
+
+
+def test_compare_fingerprint_scope_honors_job_id(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=10)
+    for record in records[5:]:
+        record["job_id"] = "job-b"
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=20,
+            event_type="warning",
+            context="High fragmentation: 40.0%",
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="alert"))[0]
+
+    def compare(job_id: str | None) -> Any:
+        return store.compare(
+            query_api.ComparisonFilter(
+                scope="fingerprint",
+                fingerprint_id=issue.fingerprint.fingerprint_id,
+                window_ns=100,
+                job_id=job_id,
+            )
+        )
+
+    assert compare(None).baseline.event_count == 10
+    assert compare("job-a").baseline.event_count == 5
+    assert compare("job-a").baseline.end_ns == 4
+    assert compare("job-b").selection.event_count == 0
+
+
+def test_compare_event_issue_says_when_nothing_lies_near_it(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=5)
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=1_000,
+            event_type="warning",
+            context="High fragmentation: 40.0%",
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="alert"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=100,
+        )
+    )
+
+    assert (result.selection.event_count, result.baseline.event_count) == (1, 0)
+    assert (
+        "baseline has no events (no other event of the issue's sessions lies "
+        "within window_ns=100 of its events); nothing to compare"
+    ) in result.warnings
 
 
 def test_compare_oom_bundle_issue_skips_captured_events_of_other_sessions(

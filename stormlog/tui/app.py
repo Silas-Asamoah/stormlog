@@ -33,6 +33,7 @@ from stormlog.outliers import (
     ComparisonFilter,
     ComparisonResult,
     compare_events,
+    empty_side_reasons,
     split_events,
 )
 from stormlog.session import (
@@ -265,10 +266,15 @@ def _build_visual_markdown() -> str:
 def _compare_rank_with_rest(
     events: list[TelemetryEvent], rank: int
 ) -> ComparisonResult:
-    selection, baseline = split_events(
-        ComparisonFilter(scope="rank", rank=rank), events
+    filters = ComparisonFilter(scope="rank", rank=rank)
+    selection, baseline = split_events(filters, events)
+    return compare_events(
+        selection,
+        baseline,
+        scope="rank",
+        criteria=filters.applied_criteria(),
+        empty_reasons=empty_side_reasons(filters, selection, baseline),
     )
-    return compare_events(selection, baseline, scope="rank", criteria={"rank": rank})
 
 
 def _build_diagnostics_markdown() -> str:

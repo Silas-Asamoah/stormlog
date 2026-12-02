@@ -495,7 +495,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Baseline session for session scope; repeat for several",
     )
     compare.add_argument("--fingerprint-id")
-    compare.add_argument("--window-ns", type=int, default=DEFAULT_NEIGHBOR_WINDOW_NS)
+    compare.add_argument(
+        "--window-ns",
+        type=int,
+        help=(
+            "Fingerprint scope: how far around an issue hit a neighbor may be "
+            f"(default {DEFAULT_NEIGHBOR_WINDOW_NS} ns)"
+        ),
+    )
     compare.add_argument(
         "--field",
         action="append",

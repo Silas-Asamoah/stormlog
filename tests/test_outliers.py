@@ -9,6 +9,7 @@ import pytest
 from scipy import stats
 
 from stormlog.outliers import (
+    DEFAULT_NEIGHBOR_WINDOW_NS,
     ELIGIBLE_FIELDS,
     MISSING_VALUE,
     ComparisonFilter,
@@ -17,6 +18,7 @@ from stormlog.outliers import (
     compare_events,
     describe_difference,
     describe_events,
+    empty_side_reasons,
     issue_defining_fields,
     ks_statistic,
     split_events,
@@ -404,10 +406,6 @@ def test_unknown_field_is_rejected() -> None:
             "earlier than",
         ),
         (
-            {"scope": "rank", "rank": 0, "baseline_session_ids": ("s",)},
-            "only apply to session scope",
-        ),
-        (
             {"scope": "session", "session_id": "s", "baseline_session_ids": ("s",)},
             "cannot also be a baseline",
         ),
@@ -420,6 +418,189 @@ def test_unknown_field_is_rejected() -> None:
 def test_comparison_filter_validation(kwargs: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         ComparisonFilter(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "unused"),
+    [
+        ({"scope": "rank", "rank": 0, "time_start_ns": 1}, "time_start_ns"),
+        ({"scope": "rank", "rank": 0, "time_end_ns": 2}, "time_end_ns"),
+        (
+            {"scope": "rank", "rank": 0, "baseline_session_ids": ("s",)},
+            "baseline_session_ids",
+        ),
+        ({"scope": "rank", "rank": 0, "fingerprint_id": "x"}, "fingerprint_id"),
+        ({"scope": "rank", "rank": 0, "window_ns": 5}, "window_ns"),
+        (
+            {
+                "scope": "window",
+                "session_id": "s",
+                "time_start_ns": 1,
+                "time_end_ns": 2,
+                "baseline_session_ids": ("b",),
+            },
+            "baseline_session_ids",
+        ),
+        (
+            {
+                "scope": "window",
+                "session_id": "s",
+                "time_start_ns": 1,
+                "time_end_ns": 2,
+                "window_ns": 5,
+            },
+            "window_ns",
+        ),
+        ({"scope": "session", "session_id": "s", "rank": 1}, "rank"),
+        (
+            {
+                "scope": "session",
+                "session_id": "s",
+                "time_start_ns": 10,
+                "time_end_ns": 20,
+            },
+            "time_start_ns, time_end_ns",
+        ),
+        (
+            {"scope": "session", "session_id": "s", "fingerprint_id": "x"},
+            "fingerprint_id",
+        ),
+        (
+            {"scope": "fingerprint", "fingerprint_id": "x", "session_id": "s"},
+            "session_id",
+        ),
+        ({"scope": "fingerprint", "fingerprint_id": "x", "rank": 1}, "rank"),
+        (
+            {"scope": "fingerprint", "fingerprint_id": "x", "time_end_ns": 2},
+            "time_end_ns",
+        ),
+    ],
+)
+def test_comparison_filter_rejects_arguments_its_scope_ignores(
+    kwargs: dict[str, Any], unused: str
+) -> None:
+    with pytest.raises(
+        ValueError, match=f"{kwargs['scope']} scope does not use {unused}$"
+    ):
+        ComparisonFilter(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"scope": "rank", "rank": 2, "job_id": "j", "limit": 3},
+            {"scope": "rank", "rank": 2, "job_id": "j", "limit": 3},
+        ),
+        (
+            {
+                "scope": "window",
+                "session_id": "s",
+                "rank": 0,
+                "time_start_ns": 1,
+                "time_end_ns": 2,
+                "fields": ("host",),
+            },
+            {
+                "scope": "window",
+                "session_id": "s",
+                "rank": 0,
+                "time_start_ns": 1,
+                "time_end_ns": 2,
+                "fields": ["host"],
+            },
+        ),
+        (
+            {"scope": "session", "session_id": "s", "baseline_session_ids": ("b",)},
+            {"scope": "session", "session_id": "s", "baseline_session_ids": ["b"]},
+        ),
+        (
+            {"scope": "fingerprint", "fingerprint_id": "x"},
+            {
+                "scope": "fingerprint",
+                "fingerprint_id": "x",
+                "window_ns": DEFAULT_NEIGHBOR_WINDOW_NS,
+            },
+        ),
+        (
+            {"scope": "fingerprint", "fingerprint_id": "x", "window_ns": 7},
+            {"scope": "fingerprint", "fingerprint_id": "x", "window_ns": 7},
+        ),
+    ],
+)
+def test_applied_criteria_echo_only_what_the_scope_uses(
+    kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    tuning = {"max_values": 50, "min_events": 30}
+    assert ComparisonFilter(**kwargs).applied_criteria() == {**expected, **tuning}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "selection", "baseline", "expected"),
+    [
+        (
+            {"scope": "rank", "rank": 7},
+            0,
+            3,
+            {"selection": "no events have rank 7"},
+        ),
+        (
+            {"scope": "rank", "rank": 0, "session_id": "s"},
+            3,
+            0,
+            {"baseline": "no events have a rank other than 0 in session s"},
+        ),
+        (
+            {"scope": "rank", "rank": 0, "session_id": "s", "job_id": "j"},
+            0,
+            0,
+            {
+                "selection": "no events in session s with job_id j",
+                "baseline": "no events in session s with job_id j",
+            },
+        ),
+        (
+            {
+                "scope": "window",
+                "session_id": "s",
+                "rank": 1,
+                "time_start_ns": 5,
+                "time_end_ns": 9,
+            },
+            0,
+            3,
+            {"selection": "no events in session s of rank 1 fall in [5, 9)"},
+        ),
+        (
+            {"scope": "session", "session_id": "s"},
+            0,
+            0,
+            {
+                "selection": "no events in session s",
+                "baseline": "no session other than s has events",
+            },
+        ),
+        (
+            {"scope": "session", "session_id": "s", "baseline_session_ids": ("b",)},
+            3,
+            0,
+            {"baseline": "no events in baseline sessions b"},
+        ),
+        ({"scope": "rank", "rank": 0}, 3, 3, {}),
+    ],
+)
+def test_empty_side_reasons_name_the_filter(
+    kwargs: dict[str, Any], selection: int, baseline: int, expected: dict[str, str]
+) -> None:
+    reasons = empty_side_reasons(
+        ComparisonFilter(**kwargs), _events(selection), _events(baseline)
+    )
+    assert reasons == expected
+    result = compare_events(
+        _events(selection), _events(baseline), scope="window", empty_reasons=reasons
+    )
+    for side, reason in expected.items():
+        assert f"{side} has no events ({reason}); nothing to compare" in result.warnings
 
 
 def test_split_events_session_scope_ignores_unlisted_sessions() -> None:
