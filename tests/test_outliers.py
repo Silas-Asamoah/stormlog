@@ -148,6 +148,55 @@ def test_missing_values_drive_numeric_score() -> None:
     assert "sparse_field" in reserved.reasons
 
 
+def test_a_field_that_does_not_differ_shows_only_its_medians() -> None:
+    # Neither the values nor the missing ratios differ, so the missing
+    # ratios explain nothing and are left out.
+    row = FieldComparison(
+        field="allocator_reserved_bytes",
+        kind="numeric",
+        score=0.0,
+        confidence="high",
+        reasons=(),
+        selection_present=40,
+        baseline_present=40,
+        selection_missing_ratio=0.0,
+        baseline_missing_ratio=0.0,
+        selection_median=150.0,
+        baseline_median=150.0,
+        statistic=0.0,
+    )
+    assert describe_difference(row) == "median 150.00 B vs 150.00 B"
+
+
+@pytest.mark.parametrize(
+    ("statistic", "expected"),
+    [
+        (0.5 + 1e-12, "median 150.00 B vs 150.00 B; missing 50% vs 0%"),
+        (0.5 - 1e-12, "median 150.00 B vs 150.00 B; missing 50% vs 0%"),
+        (0.5 + 1e-6, "median 150.00 B vs 150.00 B"),
+        (0.5 - 1e-6, "missing 50% vs 0%"),
+    ],
+)
+def test_describe_difference_near_a_tie(statistic: float, expected: str) -> None:
+    # Floating-point noise within 1e-9 counts as a tie; beyond it, whichever
+    # earned the score is shown alone.
+    row = FieldComparison(
+        field="allocator_reserved_bytes",
+        kind="numeric",
+        score=max(statistic, 0.5),
+        confidence="high",
+        reasons=(),
+        selection_present=20,
+        baseline_present=40,
+        selection_missing_ratio=0.5,
+        baseline_missing_ratio=0.0,
+        selection_median=150.0,
+        baseline_median=150.0,
+        statistic=statistic,
+    )
+    assert describe_difference(row) == expected
+
+
 def test_score_from_missing_values_is_described_as_missing_ratios() -> None:
     selection = _events(20, reserved=None) + _events(20, reserved=150)
     baseline = _events(40, reserved=150)
