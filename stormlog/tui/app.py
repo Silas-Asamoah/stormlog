@@ -263,17 +263,35 @@ def _build_visual_markdown() -> str:
     return tui_builders.build_visual_markdown()
 
 
+_DIAGNOSTICS_COMPARE_GROUP = "diagnostics-compare"
+
+
 def _compare_rank_with_rest(
-    events: list[TelemetryEvent], rank: int
+    events: list[TelemetryEvent], rank: int, rank_filtered: bool = False
 ) -> ComparisonResult:
+    """Compare ``rank`` with the other ranks among ``events``.
+
+    ``rank_filtered`` says the rank filter already cut ``events`` to the
+    ranks shown, so an empty side may only mean the filter hid the ranks
+    it needs, and its reason says so.
+    """
     filters = ComparisonFilter(scope="rank", rank=rank)
     selection, baseline = split_events(filters, events)
+    reasons = empty_side_reasons(filters, selection, baseline)
+    if rank_filtered:
+        shown = {
+            "selection": f"no events among the ranks shown have rank {rank}",
+            "baseline": (
+                f"no events among the ranks shown have a rank other than {rank}"
+            ),
+        }
+        reasons = {side: shown[side] for side in reasons}
     return compare_events(
         selection,
         baseline,
         scope="rank",
         criteria=filters.applied_criteria(),
-        empty_reasons=empty_side_reasons(filters, selection, baseline),
+        empty_reasons=reasons,
     )
 
 
@@ -1625,8 +1643,35 @@ class GPUMemoryProfilerTUI(App):
             for event in self._diagnostics_events
             if visible is None or event.rank in visible
         ]
-        result = await asyncio.to_thread(_compare_rank_with_rest, events, rank)
-        self.diagnostics_compare_table.update_rows(list(result.fields))
+        # A worker keeps the app's message queue free while the comparison
+        # runs, so a second click is handled at once instead of after the
+        # first comparison. exclusive=True cancels the comparison still
+        # running; a cancelled worker stops at its await and never writes,
+        # so the table and log always show the latest click.
+        self.run_worker(
+            self._compare_rank_in_worker(events, rank, visible is not None),
+            name="diagnostics-compare",
+            group=_DIAGNOSTICS_COMPARE_GROUP,
+            exclusive=True,
+        )
+
+    async def _compare_rank_in_worker(
+        self, events: list[TelemetryEvent], rank: int, rank_filtered: bool
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(
+                _compare_rank_with_rest, events, rank, rank_filtered
+            )
+        except Exception as exc:
+            message = f"Comparison failed: {exc}"
+            self.diagnostics_compare_table.update_rows([], empty_message=message)
+            self.log_diagnostics_message("Compare", message)
+            return
+        self.diagnostics_compare_table.update_rows(
+            list(result.fields),
+            empty_message="Comparison ran; no fields to rank.",
+            notes=list(result.warnings),
+        )
         summary = (
             f"Rank {rank}: {result.selection.event_count} events vs "
             f"{result.baseline.event_count} from ranks "
@@ -1970,6 +2015,9 @@ class GPUMemoryProfilerTUI(App):
             self.log_diagnostics_message("Diagnostics", warning)
 
     def _clear_diagnostics_views(self) -> None:
+        # A comparison of the events being replaced must not fill the table
+        # after it is cleared.
+        self.workers.cancel_group(self, _DIAGNOSTICS_COMPARE_GROUP)
         self.diagnostics_rank_table.update_rows([])
         self.diagnostics_anomaly_table.update_rows([])
         self.diagnostics_compare_table.update_rows([])

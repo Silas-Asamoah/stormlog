@@ -189,12 +189,17 @@ allocator_reserved_bytes   numeric      0.800  high        median 8.97 GB vs 6.0
 collector_health_status    categorical  0.800  high        degraded: 80% vs 0%            0% vs 0%
 utilization_ratio          numeric      0.800  high        median 0.295 vs 0.2            0% vs 0%
 device_used_bytes          numeric      0.571  high        median 9.11 GB vs 6.30 GB      53% vs 0%
-hidden_gap_bytes           numeric      0.533  high        median 307.20 MB vs 307.20 MB  53% vs 0%
+hidden_gap_bytes           numeric      0.533  high        missing 53% vs 0%              53% vs 0%
 ```
 
-`device_used_bytes` and `hidden_gap_bytes` rank through their missing ratio:
-the degraded collector dropped the device counter on about half of rank 3's
-samples, while the gap itself, where present, did not change.
+`hidden_gap_bytes` ranks through its missing ratio: the degraded collector
+dropped the device counter on about half of rank 3's samples, while the gap
+itself, where present, did not change. The Difference column says what earned
+each numeric score: the medians when the values differ more than the missing
+ratios (`device_used_bytes`), the missing ratios when those differ more, and
+both when the two are equal. In `--json`, `statistic` is the
+Kolmogorov-Smirnov statistic over present values, so `score` above it means
+the missing ratios set the score.
 
 `--json` prints the full result: the `criteria` that produced it, the
 sessions, ranks and time span of each side, every ranked field with its value
@@ -250,6 +255,9 @@ does not rewrite cross-host clocks; see [Correlation](correlation.md).
 
 In the Diagnostics tab, load live telemetry or artifacts, select a rank row,
 and press `Compare Rank`. The comparison table ranks the fields that separate
-that rank from the other ranks shown, and the log reports both sides' sizes,
-the top field and any low-confidence warning. The rank filter limits the
+that rank from the other ranks shown, with the same Difference and Missing
+columns as the table output, and the log reports both sides' sizes, the top
+field and any low-confidence warning. A comparison that ranks no fields says
+so in the table, with its warnings, and a comparison that fails shows the
+error there and in the log. The rank filter limits the
 baseline to the ranks it keeps.
