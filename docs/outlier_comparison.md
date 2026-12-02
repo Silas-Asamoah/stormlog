@@ -89,6 +89,9 @@ categorical and numeric fields rank on one scale.
   present. When a field is missing far more often on one side, the change in
   missing ratio is used instead, so a counter that disappears under a degraded
   collector still ranks. The result lists the median and p95 of each side.
+  A value that is not a finite number (`inf`, `-inf` or `nan`, which a
+  collector can write into metadata) counts as missing, since it has no place
+  on the distribution and would otherwise decide the KS statistic alone.
 
 Both scores are rank-based or share-based, so a few huge values cannot
 dominate them, and neither needs the data to follow any distribution.
