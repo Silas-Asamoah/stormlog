@@ -111,7 +111,43 @@ Identifiers are never compared: `session_id`, `job_id`, `pid`, `timestamp_ns`
 and record ids are unique by design and would only add noise. The fields that
 define a scope are left out of it, so `rank` and `local_rank` are not compared
 in rank scope, nor is `device_id`, since each rank usually owns its own
-device. `--field` (repeatable) restricts a comparison to chosen fields.
+device. `--field` (repeatable) restricts a comparison to chosen fields; a
+requested field the selection is defined by is left out with a warning.
+
+In fingerprint scope, the issue's kind and fingerprint dimensions are the
+same on every hit, so the fields they determine would score about 1.0
+without explaining anything. Those fields are left out:
+
+| Issue kind | Dimension | Fields left out |
+| --- | --- | --- |
+| `alert` | (the kind itself) | `is_alert` |
+| `alert` | `event_type` | `event_type` |
+| `alert` | `severity` | `severity` |
+| `alert` | `collector` | `collector`, `is_degraded_collector` |
+| `alert` | `backend` | `backend` |
+| `alert` | `category` (derived from the alert text) | `context` |
+| `collector_degradation` | `collector` | `collector`, `is_degraded_collector` |
+| `collector_degradation` | `backend` | `backend` |
+| `collector_degradation` | `health_status` | `collector_health_status` |
+| `collector_degradation` | `error_stem` | `collector_last_error_stem` |
+| `collector_degradation` | `partial_fields` | each listed counter, and the derived fields computed from it |
+| `oom` | `backend` | `backend` |
+| `oom` | `reason` | none: the reason is not an eligible field |
+| `hidden_memory_anomaly` | `collector` | `collector`, `is_degraded_collector` |
+| `hidden_memory_anomaly` | `backend` | `backend` |
+| `hidden_memory_anomaly` | `classification`, `severity`, `phase` | none: they describe the finding, not a field of its events |
+
+`is_degraded_collector` follows from the collector name. A counter a
+degraded collector reports as partial is missing on the issue's events by
+definition, so its missing ratio would only restate the issue; the derived
+fields that read it are `hidden_gap_bytes` (`device_used_bytes`,
+`allocator_reserved_bytes`), `allocator_gap_bytes` and
+`allocator_cache_ratio` (`allocator_allocated_bytes`,
+`allocator_reserved_bytes`), `utilization_ratio`
+(`allocator_allocated_bytes`, `device_used_bytes`, `device_total_bytes`) and
+`fragmentation_ratio` (`allocator_inactive_bytes`,
+`allocator_reserved_bytes`). Every result lists what it left out in
+`excluded_fields`, and the table output prints it under the side sizes.
 
 ## Reading The Output
 
@@ -121,6 +157,7 @@ reserved memory about 3 GB higher than the other ranks:
 ```text
 $ stormlog query compare rank ./live_sink --rank 3 --limit 6
 Selection: 300 events; baseline: 900 events
+Not compared (defines the selection): device_id, rank, local_rank
 Field                      Kind         Score  Confidence  Difference                     Missing    Reasons
 -------------------------  -----------  -----  ----------  -----------------------------  ---------  -------
 allocator_allocated_bytes  numeric      0.800  high        median 7.07 GB vs 4.80 GB      0% vs 0%
@@ -137,7 +174,8 @@ samples, while the gap itself, where present, did not change.
 
 `--json` prints the full result: the `criteria` that produced it, the
 sessions, ranks and time span of each side, every ranked field with its value
-shares or quantiles, the skipped fields, and warnings. The payload carries
+shares or quantiles, the skipped fields, the `excluded_fields` the scope or
+issue left out, and warnings. The payload carries
 `"format": "stormlog.outlier_comparison"` and `"schema_version": 1`.
 
 ## Failure Modes

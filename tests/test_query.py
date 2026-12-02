@@ -1863,9 +1863,60 @@ def test_compare_fingerprint_scope_uses_neighboring_events(tmp_path: Path) -> No
     assert result.selection.event_count == 1
     assert result.baseline.event_count == 5
     assert result.baseline.end_ns == 4
-    scores = {row.field: row.score for row in result.fields}
-    assert scores["event_type"] == scores["is_alert"] == pytest.approx(1.0)
+    compared = {row.field for row in result.fields} | {
+        row.field for row in result.skipped
+    }
+    defining = {"event_type", "is_alert", "severity", "context"}
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    assert set(result.as_dict()["excluded_fields"]) == set(result.excluded_fields)
     assert all(row.confidence == "low" for row in result.fields)
+
+
+def test_compare_collector_issue_leaves_out_its_defining_fields(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            reserved=900,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    compared = {row.field for row in result.fields}
+    defining = {
+        "collector_health_status",
+        "device_used_bytes",
+        "hidden_gap_bytes",
+        "utilization_ratio",
+        "backend",
+        "collector",
+    }
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    reserved = next(
+        row for row in result.fields if row.field == "allocator_reserved_bytes"
+    )
+    assert reserved.score == result.fields[0].score == pytest.approx(1.0)
 
 
 _BUNDLE_CREATED_NS = int(datetime(2026, 5, 12, tzinfo=timezone.utc).timestamp()) * (
