@@ -33,6 +33,7 @@ from stormlog.outliers import (
     ComparisonFilter,
     ComparisonResult,
     compare_events,
+    describe_placement,
     empty_side_reasons,
     split_events,
 )
@@ -1645,7 +1646,17 @@ class GPUMemoryProfilerTUI(App):
         if result.fields:
             top = result.fields[0]
             summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
-        self.log_diagnostics_message("Compare", "\n".join([summary, *result.warnings]))
+        placement = [
+            f"{side} ran on: {describe_placement(group)}"
+            for side, group in (
+                ("Selection", result.selection),
+                ("Baseline", result.baseline),
+            )
+            if group.event_count
+        ]
+        self.log_diagnostics_message(
+            "Compare", "\n".join([summary, *placement, *result.warnings])
+        )
 
     async def refresh_diagnostics(self) -> None:
         if self._diagnostics_source == "live":

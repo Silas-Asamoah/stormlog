@@ -115,10 +115,26 @@ as in the rollups and the hidden-gap summary; the ratio fields come from
 `stormlog.derived_fields`.
 
 Identifiers are never compared: `session_id`, `job_id`, `pid`, `timestamp_ns`
-and record ids are unique by design and would only add noise. The fields that
-define a scope are left out of it, so `rank` and `local_rank` are not compared
-in rank scope, nor is `device_id`, since each rank usually owns its own
-device. `--field` (repeatable) restricts a comparison to chosen fields; a
+and record ids are unique by design and would only add noise.
+
+Rank and session scopes compare different processes, so the fields that are
+fixed for a process and say where it ran (`host`, `device_id`, `rank`,
+`local_rank` and `world_size`) differ between the sides by construction: with
+one rank per host, `host` alone would score 1.0. These placement fields are
+not ranked in those scopes; each side's group summary lists their distinct
+values instead (`hosts`, `device_ids`, `ranks`, `local_ranks`,
+`world_sizes`), and the table output and the TUI print them, so a session that
+ran on another host stays visible. `backend` and `collector` are set once
+per process too, by the tracker that recorded it, but they say how memory was
+measured rather than where, and a side measured by another backend or a
+fallback collector reads every counter differently, so they stay ranked. Only
+these named fields are left out: a behaviour field that happens to split the
+sides perfectly, such as `collector_health_status` degraded on every selected
+event and on no baseline event, still ranks. Window and fingerprint scopes
+compare events of the same session, where placement rarely varies, so they
+rank it.
+
+`--field` (repeatable) restricts a comparison to chosen fields; a
 requested field the selection is defined by is left out with a warning.
 
 In fingerprint scope, the issue's kind and fingerprint dimensions are the
@@ -158,34 +174,45 @@ fields that read it are `hidden_gap_bytes` (`device_used_bytes`,
 
 ## Reading The Output
 
-Rank 3 of a four-rank run whose collector degraded for most of the run, with
-reserved memory about 3 GB higher than the other ranks:
+Rank 3 of a four-rank run whose collector degraded for 80% of the run and
+dropped the device counter while degraded, with reserved memory about 3 GB
+higher than the other ranks:
 
 ```text
-$ stormlog query compare rank ./live_sink --rank 3 --limit 6
+$ stormlog query compare rank ./live_sink --rank 3 --limit 10
 Selection: 300 events; baseline: 900 events
-Not compared (defines the selection): device_id, rank, local_rank
-Field                      Kind         Score  Confidence  Difference                     Missing    Reasons
--------------------------  -----------  -----  ----------  -----------------------------  ---------  -------
-allocator_allocated_bytes  numeric      0.800  high        median 7.07 GB vs 4.80 GB      0% vs 0%
-allocator_reserved_bytes   numeric      0.800  high        median 8.97 GB vs 6.00 GB      0% vs 0%
-collector_health_status    categorical  0.800  high        degraded: 80% vs 0%            0% vs 0%
-utilization_ratio          numeric      0.800  high        median 0.295 vs 0.2            0% vs 0%
-device_used_bytes          numeric      0.571  high        median 9.11 GB vs 6.30 GB      53% vs 0%
-hidden_gap_bytes           numeric      0.533  high        missing 53% vs 0%              53% vs 0%
+Selection ran on: host host-1; device_id 1; rank 3; local_rank 1; world_size 4
+Baseline ran on: host host-0, host-1; device_id 0, 1; rank 0, 1, 2; local_rank 0, 1; world_size 4
+Not compared (defines the selection): host, device_id, rank, local_rank, world_size
+Field                           Kind         Score  Confidence  Difference                 Missing    Reasons
+------------------------------  -----------  -----  ----------  -------------------------  ---------  -------
+allocator_allocated_bytes       numeric      0.800  high        median 6.33 GB vs 4.47 GB  0% vs 0%
+allocator_cache_ratio           numeric      0.800  high        median 0.244 vs 0.2        0% vs 0%
+allocator_gap_bytes             numeric      0.800  high        median 2.05 GB vs 1.12 GB  0% vs 0%
+allocator_reserved_bytes        numeric      0.800  high        median 8.38 GB vs 5.59 GB  0% vs 0%
+collector_consecutive_failures  numeric      0.800  high        median 3 vs 0              0% vs 0%
+collector_health_status         categorical  0.800  high        degraded: 80% vs 0%        0% vs 0%
+device_used_bytes               numeric      0.800  high        missing 80% vs 0%          80% vs 0%
+fragmentation_ratio             numeric      0.800  high        median 0.0333 vs 0.05      0% vs 0%
+hidden_gap_bytes                numeric      0.800  high        missing 80% vs 0%          80% vs 0%
+utilization_ratio               numeric      0.800  high        median 0.425 vs 0.3        0% vs 0%
 ```
 
-`hidden_gap_bytes` ranks through its missing ratio: the degraded collector
-dropped the device counter on about half of rank 3's samples, while the gap
-itself, where present, did not change. The Difference column says what earned
-each numeric score: the medians when the values differ more than the missing
-ratios (`device_used_bytes`), the missing ratios when those differ more, and
-both when the two are equal. In `--json`, `statistic` is the
-Kolmogorov-Smirnov statistic over present values, so `score` above it means
-the missing ratios set the score.
+The header lines say where each side ran, so a rank or session that ran on
+another host or device stays visible without being ranked, and which fields
+were left out because they define the selection.
+
+`device_used_bytes` and `hidden_gap_bytes` rank through their missing
+ratio: the degraded collector dropped the device counter, so the values that
+remain match the other ranks. The Difference column says what earned each
+numeric score: the medians when the values differ more than the missing
+ratios, the missing ratios when those differ more, and both, medians first,
+when the two are equal. In `--json`, `statistic` is the Kolmogorov-Smirnov
+statistic over present values, so a `score` above it means the missing
+ratios set the score.
 
 `--json` prints the full result: the `criteria` that produced it, the
-sessions, ranks and time span of each side, every ranked field with its value
+sessions, placement and time span of each side, every ranked field with its value
 shares or quantiles, the skipped fields, the `excluded_fields` the scope or
 issue left out, and warnings. The payload carries
 `"format": "stormlog.outlier_comparison"` and `"schema_version": 1`.
