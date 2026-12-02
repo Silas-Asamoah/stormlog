@@ -867,6 +867,30 @@ def test_split_fingerprint_events_falls_back_to_span() -> None:
     assert (split.hit_count, split.unmatched_hits) == (3, 1)
 
 
+def test_split_fingerprint_events_finds_span_events_in_the_hit_session() -> None:
+    # The events of session-b come first, so a span searched in whichever
+    # session is listed first would find none of session-a's events.
+    events = [_event(timestamp_ns=ts, session_id="session-b") for ts in (5, 15)]
+    events += [_event(timestamp_ns=ts) for ts in range(0, 100, 10)]
+    hits = [
+        IssueHit("session-b", 5),
+        IssueHit("session-a", 80, span=(50, 80)),
+    ]
+    split = split_fingerprint_events(events, hits, window_ns=10)
+    assert [(event.session_id, event.timestamp_ns) for event in split.selection] == [
+        ("session-b", 5),
+        ("session-a", 50),
+        ("session-a", 60),
+        ("session-a", 70),
+    ]
+    assert [(event.session_id, event.timestamp_ns) for event in split.baseline] == [
+        ("session-b", 15),
+        ("session-a", 40),
+        ("session-a", 80),
+    ]
+    assert (split.unmatched_hits, split.spanned_hits) == (0, 1)
+
+
 def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
     # The baseline reaches window_ns around the events a hit selected, not
     # around listed events the telemetry lacks or the ends of an empty span.
