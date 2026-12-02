@@ -2043,6 +2043,39 @@ def test_compare_oom_bundle_issue_says_why_the_baseline_is_empty(
     assert (narrow.selection.event_count, narrow.baseline.event_count) == (11, 10)
 
 
+def test_compare_fingerprint_scope_honors_job_id(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=10)
+    for record in records[5:]:
+        record["job_id"] = "job-b"
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=20,
+            event_type="warning",
+            context="High fragmentation: 40.0%",
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="alert"))[0]
+
+    def compare(job_id: str | None) -> Any:
+        return store.compare(
+            query_api.ComparisonFilter(
+                scope="fingerprint",
+                fingerprint_id=issue.fingerprint.fingerprint_id,
+                window_ns=100,
+                job_id=job_id,
+            )
+        )
+
+    assert compare(None).baseline.event_count == 10
+    assert compare("job-a").baseline.event_count == 5
+    assert compare("job-a").baseline.end_ns == 4
+    assert compare("job-b").selection.event_count == 0
+
+
 def test_compare_event_issue_says_when_nothing_lies_near_it(tmp_path: Path) -> None:
     path = tmp_path / "track.json"
     records = _comparison_records("session-a", count=5)
