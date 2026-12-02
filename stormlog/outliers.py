@@ -1108,10 +1108,12 @@ def issue_defining_fields(
     Args:
         kind: The issue kind, such as ``alert`` or ``oom``.
         dimensions: The fingerprint dimensions of the issue.
-        event_hits: Whether any hit of the issue is a telemetry event itself
-            rather than a flight-recorder bundle. An OOM issue found from
-            OOM error events then also fixes the fields in
-            :data:`ISSUE_EVENT_HIT_FIELDS`.
+        event_hits: Whether every hit of the issue is a telemetry event
+            itself rather than a flight-recorder bundle. An OOM issue found
+            only from OOM error events then also fixes the fields in
+            :data:`ISSUE_EVENT_HIT_FIELDS`. One bundle hit is enough to keep
+            them: the bundle's events are the ordinary samples before its
+            dump, where those fields still vary.
 
     Returns:
         The fields to leave out, in eligible-field order.

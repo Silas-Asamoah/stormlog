@@ -906,7 +906,11 @@ class QueryStore:
                 f"{split.unmatched_hits} of {split.hit_count} issue hits matched "
                 "no telemetry event"
             )
-        event_hits = any(
+        # Only when every hit is an event do the event fields follow from the
+        # issue. A bundle hit stands for the ordinary samples before its dump,
+        # and the tracker writes an OOM error event next to the bundle it
+        # dumps, so most real OOM issues mix both kinds of hit.
+        event_hits = all(
             link.source_kind != "oom_bundle" for link in issues[0].evidence
         )
         return (

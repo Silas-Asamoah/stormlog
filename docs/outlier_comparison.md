@@ -168,7 +168,7 @@ without explaining anything. Those fields are left out:
 | `collector_degradation` | `partial_fields` | each listed counter, and the derived fields it leaves missing |
 | `oom` | `backend` | `backend` |
 | `oom` | `reason` | none: the reason is not an eligible field |
-| `oom` | (hits that are OOM error events, not bundles) | `event_type`, `is_alert`, `severity`, `context` |
+| `oom` | (every hit is an OOM error event; none is a bundle) | `event_type`, `is_alert`, `severity`, `context` |
 | `hidden_memory_anomaly` | `collector` | `collector`, `is_degraded_collector` |
 | `hidden_memory_anomaly` | `backend` | `backend` |
 | `hidden_memory_anomaly` | `classification`, `severity`, `phase` | none: they describe the finding, not a field of its events |
@@ -177,8 +177,13 @@ An OOM issue found from OOM error events has those events as its hits:
 each is an `error` event carrying the out-of-memory message, so its event
 type, alert flag, severity and message are the same on every hit. A hit
 from a flight-recorder bundle stands for the ordinary samples before the
-dump, where those fields still vary, so an issue whose hits are all bundles
-keeps them.
+dump, where those fields still vary, so an issue with at least one bundle
+hit keeps them. That is the usual case: when the tracker dumps a bundle it
+also writes an OOM error event with the same reason and backend, so the
+issue has both kinds of hit, and its selection is mostly the bundle's
+samples with the error event among them. The four fields are left out only
+when every hit is an error event, for example when no bundle was dumped or
+the bundles are not among the inputs.
 
 `is_degraded_collector` follows from the collector name. A counter a
 degraded collector reports as partial is missing on the issue's events by
