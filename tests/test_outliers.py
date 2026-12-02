@@ -908,6 +908,18 @@ def test_split_fingerprint_events_span_end_is_exclusive() -> None:
     assert [event.timestamp_ns for event in split.baseline] == [39, 50]
 
 
+def test_issue_hit_span_covers_its_session_rank_and_half_open_range() -> None:
+    hit = IssueHit("session-a", 49, rank=1, span=(40, 50))
+    assert hit.covers_in_span(_event(timestamp_ns=40, rank=1))
+    assert hit.covers_in_span(_event(timestamp_ns=49, rank=1))
+    assert not hit.covers_in_span(_event(timestamp_ns=50, rank=1))
+    assert not hit.covers_in_span(_event(timestamp_ns=45, rank=0))
+    assert not hit.covers_in_span(
+        _event(timestamp_ns=45, rank=1, session_id="session-b")
+    )
+    assert not IssueHit("session-a", 49).covers_in_span(_event(timestamp_ns=45))
+
+
 def test_split_fingerprint_events_span_ignores_event_order() -> None:
     # Span matching searches each session's events by time, so events loaded
     # out of order, or interleaved with another session, must not matter.
