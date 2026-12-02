@@ -181,18 +181,30 @@ ISSUE_EVENT_HIT_FIELDS: Mapping[str, tuple[str, ...]] = {
     "oom": ("event_type", "is_alert", "severity", "context"),
 }
 
-# The raw counters each derived numeric field is computed from. A collector
-# that reports a counter as partial leaves these derived fields missing too.
-_DERIVED_FIELD_INPUTS: Mapping[str, tuple[str, ...]] = {
-    "hidden_gap_bytes": ("device_used_bytes", "allocator_reserved_bytes"),
-    "allocator_gap_bytes": ("allocator_allocated_bytes", "allocator_reserved_bytes"),
-    "utilization_ratio": (
-        "allocator_allocated_bytes",
-        "device_used_bytes",
-        "device_total_bytes",
+# The raw counters each derived numeric field is computed from, as groups
+# of alternatives: a collector that reports every counter of some group as
+# partial leaves the derived field missing too. utilization_ratio divides
+# the allocated bytes, or the device's used bytes when allocated is not
+# available, by the device total, so it is missing only when the total is
+# partial or both of the others are.
+_DERIVED_FIELD_INPUTS: Mapping[str, tuple[tuple[str, ...], ...]] = {
+    "hidden_gap_bytes": (("device_used_bytes",), ("allocator_reserved_bytes",)),
+    "allocator_gap_bytes": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
     ),
-    "fragmentation_ratio": ("allocator_inactive_bytes", "allocator_reserved_bytes"),
-    "allocator_cache_ratio": ("allocator_allocated_bytes", "allocator_reserved_bytes"),
+    "utilization_ratio": (
+        ("allocator_allocated_bytes", "device_used_bytes"),
+        ("device_total_bytes",),
+    ),
+    "fragmentation_ratio": (
+        ("allocator_inactive_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+    "allocator_cache_ratio": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
 }
 
 _REQUIRED_SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
@@ -1070,8 +1082,8 @@ def _partial_counter_fields(partial: object) -> set[str]:
     counters = {str(name) for name in partial}
     derived = {
         name
-        for name, inputs in _DERIVED_FIELD_INPUTS.items()
-        if counters.intersection(inputs)
+        for name, groups in _DERIVED_FIELD_INPUTS.items()
+        if any(counters.issuperset(group) for group in groups)
     }
     return counters.intersection(ELIGIBLE_FIELDS) | derived
 

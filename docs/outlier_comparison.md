@@ -160,7 +160,7 @@ without explaining anything. Those fields are left out:
 | `collector_degradation` | `backend` | `backend` |
 | `collector_degradation` | `health_status` | `collector_health_status` |
 | `collector_degradation` | `error_stem` | `collector_last_error_stem` |
-| `collector_degradation` | `partial_fields` | each listed counter, and the derived fields computed from it |
+| `collector_degradation` | `partial_fields` | each listed counter, and the derived fields it leaves missing |
 | `oom` | `backend` | `backend` |
 | `oom` | `reason` | none: the reason is not an eligible field |
 | `oom` | (hits that are OOM error events, not bundles) | `event_type`, `is_alert`, `severity`, `context` |
@@ -177,15 +177,19 @@ keeps them.
 
 `is_degraded_collector` follows from the collector name. A counter a
 degraded collector reports as partial is missing on the issue's events by
-definition, so its missing ratio would only restate the issue; the derived
-fields that read it are `hidden_gap_bytes` (`device_used_bytes`,
-`allocator_reserved_bytes`), `allocator_gap_bytes` and
-`allocator_cache_ratio` (`allocator_allocated_bytes`,
-`allocator_reserved_bytes`), `utilization_ratio`
-(`allocator_allocated_bytes`, `device_used_bytes`, `device_total_bytes`) and
-`fragmentation_ratio` (`allocator_inactive_bytes`,
-`allocator_reserved_bytes`). Every result lists what it left out in
-`excluded_fields`, and the table output prints it under the side sizes.
+definition, so its missing ratio would only restate the issue. A derived
+field that cannot be computed without it is left out too:
+`hidden_gap_bytes` when `device_used_bytes` or `allocator_reserved_bytes`
+is partial, `allocator_gap_bytes` and `allocator_cache_ratio` when
+`allocator_allocated_bytes` or `allocator_reserved_bytes` is, and
+`fragmentation_ratio` when `allocator_inactive_bytes` or
+`allocator_reserved_bytes` is. `utilization_ratio` divides
+`allocator_allocated_bytes`, or `device_used_bytes` when allocated is not
+available, by `device_total_bytes`, so it is left out only when
+`device_total_bytes` is partial or both of the others are; with just one of
+them partial it is still computed, and compared. Every result lists what it
+left out in `excluded_fields`, and the table output prints it under the
+side sizes.
 
 ## Reading The Output
 

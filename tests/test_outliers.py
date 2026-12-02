@@ -314,7 +314,6 @@ def test_rank_scope_excludes_rank_fields() -> None:
                 "is_degraded_collector",
                 "device_used_bytes",
                 "hidden_gap_bytes",
-                "utilization_ratio",
             ),
         ),
         (
@@ -355,6 +354,44 @@ def test_oom_issue_from_error_events_leaves_out_what_they_share(
     dimensions = {"backend": "cuda", "reason": "torch.cuda.OutOfMemoryError"}
     assert issue_defining_fields("oom", dimensions, event_hits=event_hits) == expected
     assert issue_defining_fields("alert", {}, event_hits=event_hits) == ("is_alert",)
+
+
+@pytest.mark.parametrize(
+    ("partial", "missing"),
+    [
+        (["device_used_bytes"], {"hidden_gap_bytes"}),
+        (
+            ["allocator_allocated_bytes"],
+            {"allocator_gap_bytes", "allocator_cache_ratio"},
+        ),
+        (
+            ["allocator_allocated_bytes", "device_used_bytes"],
+            {
+                "hidden_gap_bytes",
+                "allocator_gap_bytes",
+                "allocator_cache_ratio",
+                "utilization_ratio",
+            },
+        ),
+        (["device_total_bytes"], {"utilization_ratio"}),
+    ],
+)
+def test_partial_counters_leave_out_only_the_derived_fields_they_empty(
+    partial: list[str], missing: set[str]
+) -> None:
+    # utilization_ratio reads allocated bytes, or device used bytes when
+    # allocated is missing, so one of the two being partial leaves it intact.
+    derived = {
+        "hidden_gap_bytes",
+        "allocator_gap_bytes",
+        "utilization_ratio",
+        "fragmentation_ratio",
+        "allocator_cache_ratio",
+    }
+    defined = issue_defining_fields(
+        "collector_degradation", {"partial_fields": partial}
+    )
+    assert derived.intersection(defined) == missing
 
 
 def test_excluded_fields_are_listed_and_requested_ones_warn() -> None:

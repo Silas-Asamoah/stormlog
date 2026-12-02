@@ -1905,7 +1905,6 @@ def test_compare_collector_issue_leaves_out_its_defining_fields(
         "collector_health_status",
         "device_used_bytes",
         "hidden_gap_bytes",
-        "utilization_ratio",
         "backend",
         "collector",
     }
@@ -1916,6 +1915,45 @@ def test_compare_collector_issue_leaves_out_its_defining_fields(
         row for row in result.fields if row.field == "allocator_reserved_bytes"
     )
     assert reserved.score == result.fields[0].score == pytest.approx(1.0)
+
+
+def test_compare_collector_issue_ranks_utilization_when_one_counter_is_partial(
+    tmp_path: Path,
+) -> None:
+    # The degraded collector drops device_used_bytes, but utilization_ratio
+    # is read from allocated bytes, which it still reports.
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    for index in range(40):
+        record = _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            allocated=600,
+            reserved=700,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        # Schema 4 lets a collector leave a counter it could not read empty.
+        record.update(schema_version=4, device_used_bytes=None)
+        records.append(record)
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert "utilization_ratio" not in result.excluded_fields
+    utilization = next(row for row in result.fields if row.field == "utilization_ratio")
+    assert utilization.selection_missing_ratio == 0.0
+    assert (utilization.selection_median, utilization.baseline_median) == (0.6, 0.1)
+    assert utilization.score == pytest.approx(1.0)
 
 
 _BUNDLE_CREATED_NS = int(datetime(2026, 5, 12, tzinfo=timezone.utc).timestamp()) * (
