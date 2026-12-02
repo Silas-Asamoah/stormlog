@@ -1668,7 +1668,9 @@ class GPUMemoryProfilerTUI(App):
         # runs, so a second click is handled at once instead of after the
         # first comparison. exclusive=True cancels the comparison still
         # running; a cancelled worker stops at its await and never writes,
-        # so the table and log always show the latest click.
+        # so the table and log always show the latest click. Cancelling only
+        # stops the result from being written: the thread computing it
+        # cannot be interrupted and runs to completion.
         self.run_worker(
             self._compare_rank_in_worker(events, rank, visible is not None),
             name="diagnostics-compare",
@@ -1997,6 +1999,10 @@ class GPUMemoryProfilerTUI(App):
     def _refresh_diagnostics_model(
         self, extra_warnings: list[str] | None = None
     ) -> None:
+        # The events or the ranks shown have changed, so a comparison still
+        # running describes data that is no longer shown and must not be
+        # written into the table or the log.
+        self.workers.cancel_group(self, _DIAGNOSTICS_COMPARE_GROUP)
         if not self._diagnostics_events:
             self._diagnostics_model = None
             self._clear_diagnostics_views()

@@ -579,6 +579,83 @@ def test_diagnostics_clear_drops_a_running_comparison(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("change", ["load", "refresh", "rank-filter"])
+def test_diagnostics_change_drops_a_running_comparison(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # A comparison of rank 1 is held while the shown data changes and events
+    # remain: new events are loaded, the live view is refreshed, or a rank
+    # filter hides rank 0, which the comparison used as its baseline. The
+    # held comparison describes data no longer shown and must write nothing.
+    started = threading.Event()
+    release = threading.Event()
+    held_done = threading.Event()
+    compare_rank = appmod._compare_rank_with_rest
+
+    def _held(events: list[Any], rank: int, rank_filtered: bool) -> Any:
+        started.set()
+        try:
+            release.wait(timeout=10)
+            return compare_rank(events, rank, rank_filtered)
+        finally:
+            held_done.set()
+
+    monkeypatch.setattr(appmod, "_compare_rank_with_rest", _held)
+
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            count = _compare_entries(app)
+            app._diagnostics_active_rank = 1
+            try:
+                await _click_compare_button(pilot, app)
+                deadline = time.monotonic() + 30
+                while not started.is_set():
+                    assert time.monotonic() < deadline, "the comparison never started"
+                    await pilot.pause(0.02)
+                session.telemetry_events = [
+                    _make_event(rank, 10.0 + index)
+                    for rank in (0, 1)
+                    for index in range(5)
+                ]
+                if change == "load":
+                    await pilot.click("#btn-diag-load-live")
+                elif change == "refresh":
+                    await pilot.click("#btn-diag-refresh")
+                else:
+                    app.diagnostics_rank_filter_input.value = "1"
+                    await pilot.click("#btn-diag-apply-filter")
+                await pilot.pause()
+                assert app._diagnostics_events
+            finally:
+                release.set()
+            deadline = time.monotonic() + 30
+            while not held_done.is_set():
+                assert time.monotonic() < deadline, "the held comparison never ended"
+                await pilot.pause(0.02)
+            for _ in range(10):
+                await pilot.pause(0.02)
+
+            assert _compare_entries(app) == count
+            assert "Rank 1:" not in _log_text(app.diagnostics_log)
+            table = app.diagnostics_compare_table
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert not any("events" in str(cell) for cell in cells)
+
+    asyncio.run(scenario())
+
+
 def test_diagnostics_refresh_passes_markers_to_timeline_renderer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
