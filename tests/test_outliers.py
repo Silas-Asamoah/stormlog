@@ -766,6 +766,23 @@ def test_split_fingerprint_events_falls_back_to_span() -> None:
     assert (split.hit_count, split.unmatched_hits) == (3, 1)
 
 
+def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
+    # The baseline reaches window_ns around the events a hit selected, not
+    # around listed events the telemetry lacks or the ends of an empty span.
+    events = [_event(timestamp_ns=ts) for ts in range(0, 110, 10)]
+    events.append(_event(timestamp_ns=255))
+    listed = IssueHit(
+        "session-a", 60, event_keys=frozenset({(0, 50), (0, 60), (0, 250)})
+    )
+    split = split_fingerprint_events(events, [listed], window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [50, 60]
+    assert [event.timestamp_ns for event in split.baseline] == [40, 70]
+    spanned = IssueHit("session-a", 250, span=(75, 250))
+    split = split_fingerprint_events(events, [spanned], window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [80, 90, 100]
+    assert [event.timestamp_ns for event in split.baseline] == [70]
+
+
 def test_describe_difference_formats_each_kind() -> None:
     selection = _events(40, reserved=3 * 1024**3, host="b")
     baseline = _events(40, reserved=1024**3, host="a")

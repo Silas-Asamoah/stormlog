@@ -1977,6 +1977,31 @@ def test_compare_oom_bundle_issue_prefers_the_events_it_captured(
     assert result.baseline.event_count == 62
 
 
+def test_compare_oom_bundle_issue_reaches_from_the_events_in_telemetry(
+    tmp_path: Path,
+) -> None:
+    # The bundle kept the last 100 s, but the telemetry stops 50 s before the
+    # dump and resumes 5 s after it. The baseline reaches 60 s around the
+    # events actually selected, not around the ones the telemetry lacks.
+    records = _seconds_before_bundle(120)
+    after = [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS + seconds * 1_000_000_000,
+        )
+        for seconds in range(5, 21)
+    ]
+
+    result = _oom_bundle_issue_comparison(
+        tmp_path, records[:-50] + after, records[-100:]
+    )
+
+    assert result.selection.event_count == 50
+    assert result.selection.end_ns == records[-51]["timestamp_ns"]
+    assert result.baseline.event_count == 26
+    assert result.baseline.end_ns == _BUNDLE_CREATED_NS + 10 * 1_000_000_000
+
+
 def test_compare_oom_bundle_issue_without_nearby_telemetry_warns(
     tmp_path: Path,
 ) -> None:

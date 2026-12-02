@@ -658,13 +658,6 @@ class IssueHit:
             return frozenset()
         return frozenset({(self.rank, self.timestamp_ns)})
 
-    def extent(self, use_span: bool) -> tuple[int, int] | None:
-        """Return the first and last timestamp the hit stands for."""
-        if use_span and self.span is not None:
-            return self.span[0], self.span[1] - 1
-        times = [timestamp for _rank, timestamp in self.exact_keys()]
-        return (min(times), max(times)) if times else None
-
     def covers_in_span(self, event: TelemetryEvent) -> bool:
         """Return whether ``event`` falls in the hit's fallback span."""
         if self.span is None or event.session_id != self.session_id:
@@ -697,8 +690,8 @@ def split_fingerprint_events(
         hits: Where each piece of issue evidence lies. Hits without a session
             or timestamp cannot be matched to telemetry and count as
             unmatched.
-        window_ns: How far before the first and after the last event of a
-            hit a neighbor may be.
+        window_ns: How far before the first and after the last event a hit
+            selected a neighbor may be.
 
     Returns:
         The events the hits stand for, the other events of the same sessions
@@ -709,9 +702,10 @@ def split_fingerprint_events(
     located = _located_hits(all_hits)
     sessions = {hit.session_id for hit in located}
     candidates = [event for event in events if event.session_id in sessions]
-    selected, matched = _match_exact_hits(candidates, located)
-    spanned = _match_span_hits(candidates, located, selected, matched)
-    reach = _hit_reach(located, spanned, window_ns)
+    matched = _match_exact_hits(candidates, located)
+    _match_span_hits(candidates, located, matched)
+    selected = {index for indices in matched.values() for index in indices}
+    reach = _hit_reach(candidates, located, matched, window_ns)
     selection: list[TelemetryEvent] = []
     baseline: list[TelemetryEvent] = []
     for index, event in enumerate(candidates):
@@ -738,32 +732,28 @@ def _located_hits(hits: Sequence[IssueHit]) -> list[IssueHit]:
 
 def _match_exact_hits(
     candidates: Sequence[TelemetryEvent], hits: Sequence[IssueHit]
-) -> tuple[set[int], set[int]]:
-    """Return the indices of events named exactly, and of hits that found one."""
+) -> dict[int, list[int]]:
+    """Return, per hit that names an event exactly, the indices it selects."""
     hits_by_key: dict[tuple[str | None, int | None, int], list[int]] = defaultdict(list)
     for hit_index, hit in enumerate(hits):
         for rank, timestamp_ns in hit.exact_keys():
             hits_by_key[(hit.session_id, rank, timestamp_ns)].append(hit_index)
-    selected: set[int] = set()
-    matched: set[int] = set()
+    matched: dict[int, list[int]] = defaultdict(list)
     for index, event in enumerate(candidates):
         found = hits_by_key.get(
             (event.session_id, event.rank, event.timestamp_ns), []
         ) + hits_by_key.get((event.session_id, None, event.timestamp_ns), [])
-        if found:
-            selected.add(index)
-            matched.update(found)
-    return selected, matched
+        for hit_index in found:
+            matched[hit_index].append(index)
+    return dict(matched)
 
 
 def _match_span_hits(
     candidates: Sequence[TelemetryEvent],
     hits: Sequence[IssueHit],
-    selected: set[int],
-    matched: set[int],
-) -> set[int]:
-    """Select span events for hits no exact event matched; return those hits."""
-    spanned: set[int] = set()
+    matched: dict[int, list[int]],
+) -> None:
+    """Add the span events of each hit no exact event matched to ``matched``."""
     for hit_index, hit in enumerate(hits):
         if hit_index in matched or hit.span is None:
             continue
@@ -771,30 +761,32 @@ def _match_span_hits(
             index for index, event in enumerate(candidates) if hit.covers_in_span(event)
         ]
         if covered:
-            selected.update(covered)
-            matched.add(hit_index)
-            spanned.add(hit_index)
-    return spanned
+            matched[hit_index] = covered
 
 
 _Reach = tuple[list[int], list[int]]
 
 
 def _hit_reach(
-    hits: Sequence[IssueHit], spanned: set[int], window_ns: int
+    candidates: Sequence[TelemetryEvent],
+    hits: Sequence[IssueHit],
+    matched: Mapping[int, list[int]],
+    window_ns: int,
 ) -> dict[str | None, _Reach]:
     """Return, per session, the merged time ranges a neighbor may lie in.
 
-    Each session maps to the sorted starts and the matching ends of
+    A hit reaches ``window_ns`` before the first and after the last event it
+    selected, so evidence that names events missing from the telemetry, or a
+    span with no events near its ends, does not widen the baseline. Each
+    session maps to the sorted starts and the matching ends of
     non-overlapping, inclusive ranges.
     """
     ranges: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
-    for hit_index, hit in enumerate(hits):
-        extent = hit.extent(use_span=hit_index in spanned)
-        if extent is not None:
-            ranges[hit.session_id].append(
-                (extent[0] - window_ns, extent[1] + window_ns)
-            )
+    for hit_index, indices in matched.items():
+        times = [candidates[index].timestamp_ns for index in indices]
+        ranges[hits[hit_index].session_id].append(
+            (min(times) - window_ns, max(times) + window_ns)
+        )
     return {session: _merge_ranges(spans) for session, spans in ranges.items()}
 
 
