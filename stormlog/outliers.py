@@ -522,7 +522,8 @@ def empty_side_reasons(
     """Name the filter that left each empty side of a comparison empty.
 
     Covers the ``rank``, ``window`` and ``session`` scopes; fingerprint scope
-    reports unmatched issue hits itself.
+    reports unmatched issue hits itself, and an empty baseline through
+    :func:`fingerprint_empty_reasons`.
 
     Returns:
         A reason per empty side, keyed ``selection`` or ``baseline``.
@@ -542,6 +543,43 @@ def empty_side_reasons(
     if baseline:
         del reasons["baseline"]
     return reasons
+
+
+def fingerprint_empty_reasons(
+    split: FingerprintSplit, window_ns: int
+) -> dict[str, str]:
+    """Say why a fingerprint comparison found its issue's events but no baseline.
+
+    An empty selection is reported as unmatched issue hits instead.
+
+    Args:
+        split: The split of the issue's events and their neighbors.
+        window_ns: The neighbor window the split used.
+
+    Returns:
+        ``{"baseline": reason}`` when the selection has events and the
+        baseline has none, otherwise an empty mapping.
+    """
+    if not split.selection or split.baseline:
+        return {}
+    if split.spanned_hits:
+        # The same window sets the span before an OOM bundle and the reach
+        # around it, so when the session's events all lie in that span they
+        # are all selected and nothing is left to compare against.
+        return {
+            "baseline": (
+                f"every event within window_ns={window_ns} of the issue lies "
+                "in the span before its OOM bundle and was selected; a "
+                "smaller --window-ns shortens the span and leaves the "
+                "earlier events as the baseline"
+            )
+        }
+    return {
+        "baseline": (
+            "no other event of the issue's sessions lies within "
+            f"window_ns={window_ns} of its events"
+        )
+    }
 
 
 def _limits_label(filters: ComparisonFilter) -> str:
@@ -690,12 +728,17 @@ class IssueHit:
 
 @dataclass(frozen=True)
 class FingerprintSplit:
-    """One issue's events, their neighbors, and how many hits found none."""
+    """One issue's events, their neighbors, and how many hits found none.
+
+    ``spanned_hits`` counts the hits that matched no event exactly and stand
+    for the events in their span instead.
+    """
 
     selection: list[TelemetryEvent]
     baseline: list[TelemetryEvent]
     hit_count: int
     unmatched_hits: int
+    spanned_hits: int = 0
 
 
 def split_fingerprint_events(
@@ -724,7 +767,7 @@ def split_fingerprint_events(
     sessions = {hit.session_id for hit in located}
     candidates = [event for event in events if event.session_id in sessions]
     matched = _match_exact_hits(candidates, located)
-    _match_span_hits(candidates, located, matched)
+    spanned = _match_span_hits(candidates, located, matched)
     selected = {index for indices in matched.values() for index in indices}
     reach = _hit_reach(candidates, located, matched, window_ns)
     selection: list[TelemetryEvent] = []
@@ -739,6 +782,7 @@ def split_fingerprint_events(
         baseline=baseline,
         hit_count=len(all_hits),
         unmatched_hits=len(all_hits) - len(matched),
+        spanned_hits=spanned,
     )
 
 
@@ -773,8 +817,13 @@ def _match_span_hits(
     candidates: Sequence[TelemetryEvent],
     hits: Sequence[IssueHit],
     matched: dict[int, list[int]],
-) -> None:
-    """Add the span events of each hit no exact event matched to ``matched``."""
+) -> int:
+    """Add the span events of each hit no exact event matched to ``matched``.
+
+    Returns:
+        How many hits were matched by their span.
+    """
+    spanned = 0
     timelines: dict[str | None, _Timeline] | None = None
     for hit_index, hit in enumerate(hits):
         if hit_index in matched or hit.span is None:
@@ -793,6 +842,8 @@ def _match_span_hits(
         ]
         if covered:
             matched[hit_index] = covered
+            spanned += 1
+    return spanned
 
 
 _Timeline = tuple[list[int], list[int]]
@@ -1339,6 +1390,7 @@ __all__ = [
     "describe_events",
     "describe_placement",
     "empty_side_reasons",
+    "fingerprint_empty_reasons",
     "issue_defining_fields",
     "ks_statistic",
     "split_events",

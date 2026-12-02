@@ -46,6 +46,7 @@ from .outliers import (
     IssueHit,
     compare_events,
     empty_side_reasons,
+    fingerprint_empty_reasons,
     issue_defining_fields,
     split_events,
     split_fingerprint_events,
@@ -854,11 +855,12 @@ class QueryStore:
         warnings = [warning.message for warning in self.catalog.warnings]
         excluded: tuple[str, ...] = ()
         if filters.scope == "fingerprint":
-            selection, baseline, excluded = self._fingerprint_split(
+            selection, baseline, excluded, empty_reasons = self._fingerprint_split(
                 filters, events, warnings
             )
         else:
             selection, baseline = split_events(filters, events)
+            empty_reasons = empty_side_reasons(filters, selection, baseline)
         return compare_events(
             selection,
             baseline,
@@ -870,7 +872,7 @@ class QueryStore:
             limit=filters.limit,
             criteria=filters.applied_criteria(),
             warnings=warnings,
-            empty_reasons=empty_side_reasons(filters, selection, baseline),
+            empty_reasons=empty_reasons,
         )
 
     def _fingerprint_split(
@@ -878,12 +880,14 @@ class QueryStore:
         filters: ComparisonFilter,
         events: Sequence[TelemetryEvent],
         warnings: list[str],
-    ) -> tuple[list[TelemetryEvent], list[TelemetryEvent], tuple[str, ...]]:
-        """Return the issue's events, their neighbors and its defining fields."""
+    ) -> tuple[
+        list[TelemetryEvent], list[TelemetryEvent], tuple[str, ...], dict[str, str]
+    ]:
+        """Return the issue's events, neighbors, defining fields and empty reasons."""
         issues = self.list_issues(IssueFilter(fingerprint_id=filters.fingerprint_id))
         if not issues:
             warnings.append(f"no issue has fingerprint {filters.fingerprint_id}")
-            return [], [], ()
+            return [], [], (), {}
         fingerprint = issues[0].fingerprint
         split = split_fingerprint_events(
             [
@@ -911,6 +915,7 @@ class QueryStore:
             issue_defining_fields(
                 fingerprint.kind, fingerprint.dimensions, event_hits=event_hits
             ),
+            fingerprint_empty_reasons(split, filters.neighbor_window_ns),
         )
 
     def list_issues(
