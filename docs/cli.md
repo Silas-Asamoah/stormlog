@@ -454,7 +454,8 @@ Each field gets a score from 0 to 1, with a confidence and the largest
 difference behind it. `--field` (repeatable) restricts the comparison,
 `--limit` keeps the top fields, `--min-events` sets the support below which
 results are low confidence, and `--max-values` sets the distinct-value count
-above which a categorical field is skipped. A scope without its required flags
+above which a categorical field is skipped. A scope without its required flags,
+or given a selection flag it does not use (such as `--rank` in session scope),
 exits 2. See [Outlier Comparison](outlier_comparison.md) for the scoring and
 its failure modes.
 
