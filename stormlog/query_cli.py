@@ -17,6 +17,7 @@ from .outliers import (
     DEFAULT_NEIGHBOR_WINDOW_NS,
     ELIGIBLE_FIELDS,
     describe_difference,
+    describe_placement,
 )
 
 if TYPE_CHECKING:
@@ -273,6 +274,9 @@ def _query_compare(
         f"Selection: {result.selection.event_count} events; "
         f"baseline: {result.baseline.event_count} events"
     )
+    for side, group in (("Selection", result.selection), ("Baseline", result.baseline)):
+        if group.event_count:
+            print(f"{side} ran on: {describe_placement(group)}")
     if result.excluded_fields:
         print(
             f"Not compared (defines the selection): {', '.join(result.excluded_fields)}"

@@ -33,6 +33,7 @@ from stormlog.outliers import (
     ComparisonFilter,
     ComparisonResult,
     compare_events,
+    describe_placement,
     empty_side_reasons,
     split_events,
 )
@@ -275,6 +276,26 @@ def _compare_rank_with_rest(
         criteria=filters.applied_criteria(),
         empty_reasons=empty_side_reasons(filters, selection, baseline),
     )
+
+
+def _comparison_log_lines(rank: int, result: ComparisonResult) -> list[str]:
+    summary = (
+        f"Rank {rank}: {result.selection.event_count} events vs "
+        f"{result.baseline.event_count} from ranks "
+        f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+    )
+    if result.fields:
+        top = result.fields[0]
+        summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
+    placement = [
+        f"{side} ran on: {describe_placement(group)}"
+        for side, group in (
+            ("Selection", result.selection),
+            ("Baseline", result.baseline),
+        )
+        if group.event_count
+    ]
+    return [summary, *placement, *result.warnings]
 
 
 def _build_diagnostics_markdown() -> str:
@@ -1637,15 +1658,9 @@ class GPUMemoryProfilerTUI(App):
             empty_message="Comparison ran; no fields to rank.",
             notes=list(result.warnings),
         )
-        summary = (
-            f"Rank {rank}: {result.selection.event_count} events vs "
-            f"{result.baseline.event_count} from ranks "
-            f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+        self.log_diagnostics_message(
+            "Compare", "\n".join(_comparison_log_lines(rank, result))
         )
-        if result.fields:
-            top = result.fields[0]
-            summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
-        self.log_diagnostics_message("Compare", "\n".join([summary, *result.warnings]))
 
     async def refresh_diagnostics(self) -> None:
         if self._diagnostics_source == "live":

@@ -112,11 +112,26 @@ CATEGORICAL_FIELDS: tuple[str, ...] = tuple(_CATEGORICAL_FIELDS)
 NUMERIC_FIELDS: tuple[str, ...] = tuple(_NUMERIC_FIELDS)
 ELIGIBLE_FIELDS: tuple[str, ...] = CATEGORICAL_FIELDS + NUMERIC_FIELDS
 
-# The field that defines each scope cannot explain its own selection.
+# Fields fixed for a process that say where it ran. Rank and session scopes
+# compare different processes, so these differ between the sides by
+# construction (one rank per host or device, a rerun on another node) and
+# would top the ranking without explaining anything. Each side's group
+# summary lists their values instead. backend and collector are also fixed
+# per process, but they say how memory was measured, not where, so a side
+# measured differently stays visible in the ranking.
+PLACEMENT_FIELDS: tuple[str, ...] = (
+    "host",
+    "device_id",
+    "rank",
+    "local_rank",
+    "world_size",
+)
+
+# The fields that define each scope cannot explain its own selection.
 SCOPE_DEFINING_FIELDS: Mapping[ComparisonScope, tuple[str, ...]] = {
-    "rank": ("rank", "local_rank", "device_id"),
+    "rank": PLACEMENT_FIELDS,
     "window": (),
-    "session": (),
+    "session": PLACEMENT_FIELDS,
     "fingerprint": (),
 }
 
@@ -300,13 +315,32 @@ class ComparisonFilter:
 
 @dataclass(frozen=True)
 class ComparisonGroup:
-    """Size and identity of one side of a comparison."""
+    """Size, identity and placement of one side of a comparison.
+
+    ``hosts``, ``device_ids``, ``ranks``, ``local_ranks`` and ``world_sizes``
+    list the distinct values of the placement fields, which rank and session
+    scopes do not rank.
+    """
 
     event_count: int
     session_ids: tuple[str, ...] = ()
     ranks: tuple[int, ...] = ()
     start_ns: int | None = None
     end_ns: int | None = None
+    hosts: tuple[str, ...] = ()
+    device_ids: tuple[int, ...] = ()
+    local_ranks: tuple[int, ...] = ()
+    world_sizes: tuple[int, ...] = ()
+
+    def placement(self) -> dict[str, tuple[object, ...]]:
+        """Return the distinct values of each placement field."""
+        return {
+            "host": self.hosts,
+            "device_id": self.device_ids,
+            "rank": self.ranks,
+            "local_rank": self.local_ranks,
+            "world_size": self.world_sizes,
+        }
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the group to a JSON-safe dictionary."""
@@ -316,6 +350,10 @@ class ComparisonGroup:
             "ranks": list(self.ranks),
             "start_ns": self.start_ns,
             "end_ns": self.end_ns,
+            "hosts": list(self.hosts),
+            "device_ids": list(self.device_ids),
+            "local_ranks": list(self.local_ranks),
+            "world_sizes": list(self.world_sizes),
         }
 
 
@@ -806,7 +844,7 @@ def _format_value(name: str, value: float) -> str:
 
 
 def describe_events(events: Sequence[TelemetryEvent]) -> ComparisonGroup:
-    """Summarize which sessions, ranks and time span a set of events covers."""
+    """Summarize the sessions, placement and time span a set of events covers."""
     if not events:
         return ComparisonGroup(event_count=0)
     timestamps = [event.timestamp_ns for event in events]
@@ -816,7 +854,27 @@ def describe_events(events: Sequence[TelemetryEvent]) -> ComparisonGroup:
         ranks=tuple(sorted({event.rank for event in events})),
         start_ns=min(timestamps),
         end_ns=max(timestamps),
+        hosts=tuple(sorted({event.host for event in events})),
+        device_ids=tuple(sorted({event.device_id for event in events})),
+        local_ranks=tuple(sorted({event.local_rank for event in events})),
+        world_sizes=tuple(sorted({event.world_size for event in events})),
     )
+
+
+def describe_placement(group: ComparisonGroup, *, max_values: int = 8) -> str:
+    """Return a one-line summary of where a side's events ran.
+
+    Each placement field lists its distinct values, up to ``max_values`` of
+    them and then how many more there are.
+    """
+    parts = []
+    for name, values in group.placement().items():
+        shown = ", ".join(str(value) for value in values[:max_values])
+        extra = len(values) - max_values
+        parts.append(
+            f"{name} {shown or '-'}" + (f" (+{extra} more)" if extra > 0 else "")
+        )
+    return "; ".join(parts)
 
 
 def compare_events(
@@ -1202,6 +1260,7 @@ __all__ = [
     "ISSUE_KIND_FIELDS",
     "MISSING_VALUE",
     "NUMERIC_FIELDS",
+    "PLACEMENT_FIELDS",
     "SCOPE_ARGUMENTS",
     "SCOPE_DEFINING_FIELDS",
     "TOP_VALUE_COUNT",
@@ -1219,6 +1278,7 @@ __all__ = [
     "compare_events",
     "describe_difference",
     "describe_events",
+    "describe_placement",
     "empty_side_reasons",
     "issue_defining_fields",
     "ks_statistic",

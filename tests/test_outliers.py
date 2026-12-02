@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -12,12 +13,14 @@ from stormlog.outliers import (
     DEFAULT_NEIGHBOR_WINDOW_NS,
     ELIGIBLE_FIELDS,
     MISSING_VALUE,
+    PLACEMENT_FIELDS,
     ComparisonFilter,
     FieldComparison,
     IssueHit,
     compare_events,
     describe_difference,
     describe_events,
+    describe_placement,
     empty_side_reasons,
     issue_defining_fields,
     ks_statistic,
@@ -315,7 +318,55 @@ def test_excluded_fields_are_listed_and_requested_ones_warn() -> None:
         in result.warnings
     )
     rank = compare_events(selection, baseline, scope="rank")
-    assert rank.excluded_fields == ("device_id", "rank", "local_rank")
+    assert rank.excluded_fields == PLACEMENT_FIELDS
+
+
+def _placed_events(
+    count: int, *, rank: int, host: str, health: str, session_id: str = "session-a"
+) -> list[TelemetryEvent]:
+    events = _events(
+        count,
+        rank=rank,
+        host=host,
+        session_id=session_id,
+        metadata={"collector_health_status": health},
+    )
+    return [replace(event, device_id=rank, world_size=4 + rank % 2) for event in events]
+
+
+@pytest.mark.parametrize("scope", ["rank", "session"])
+def test_placement_fields_are_listed_not_ranked(scope: str) -> None:
+    selection = _placed_events(
+        40, rank=1, host="node-1", health="degraded", session_id="session-b"
+    )
+    baseline = _placed_events(40, rank=0, host="node-0", health="healthy")
+    result = compare_events(selection, baseline, scope=scope)  # type: ignore[arg-type]
+
+    compared = {row.field for row in result.fields} | {
+        row.field for row in result.skipped
+    }
+    assert not compared & set(PLACEMENT_FIELDS)
+    assert set(PLACEMENT_FIELDS) <= set(result.excluded_fields)
+    health = _field(result, "collector_health_status")
+    assert health.score == pytest.approx(1.0)
+    assert result.selection.placement() == {
+        "host": ("node-1",),
+        "device_id": (1,),
+        "rank": (1,),
+        "local_rank": (1,),
+        "world_size": (5,),
+    }
+    assert result.baseline.as_dict()["hosts"] == ["node-0"]
+    assert describe_placement(result.baseline) == (
+        "host node-0; device_id 0; rank 0; local_rank 0; world_size 4"
+    )
+
+
+def test_describe_placement_caps_long_lists() -> None:
+    events = [_event(rank=index % 2, host=f"node-{index:02d}") for index in range(12)]
+    line = describe_placement(describe_events(events), max_values=3)
+    assert line.startswith("host node-00, node-01, node-02 (+9 more); ")
+    assert "; rank 0, 1; " in line
 
 
 def test_field_restriction_and_limit() -> None:
@@ -358,6 +409,10 @@ def test_result_serializes_with_format_and_groups() -> None:
         "ranks": [1],
         "start_ns": 1_000,
         "end_ns": 1_001,
+        "hosts": ["host-a"],
+        "device_ids": [0],
+        "local_ranks": [1],
+        "world_sizes": [2],
     }
     assert describe_events([]).event_count == 0
 
