@@ -45,6 +45,7 @@ from .outliers import (
     ComparisonResult,
     IssueHit,
     compare_events,
+    issue_defining_fields,
     split_events,
     split_fingerprint_events,
 )
@@ -850,14 +851,18 @@ class QueryStore:
             )
         ]
         warnings = [warning.message for warning in self.catalog.warnings]
+        excluded: tuple[str, ...] = ()
         if filters.scope == "fingerprint":
-            selection, baseline = self._fingerprint_split(filters, events, warnings)
+            selection, baseline, excluded = self._fingerprint_split(
+                filters, events, warnings
+            )
         else:
             selection, baseline = split_events(filters, events)
         return compare_events(
             selection,
             baseline,
             scope=filters.scope,
+            excluded_fields=excluded,
             fields=filters.fields,
             max_values=filters.max_values,
             min_events=filters.min_events,
@@ -875,11 +880,13 @@ class QueryStore:
         filters: ComparisonFilter,
         events: Sequence[TelemetryEvent],
         warnings: list[str],
-    ) -> tuple[list[TelemetryEvent], list[TelemetryEvent]]:
+    ) -> tuple[list[TelemetryEvent], list[TelemetryEvent], tuple[str, ...]]:
+        """Return the issue's events, their neighbors and its defining fields."""
         issues = self.list_issues(IssueFilter(fingerprint_id=filters.fingerprint_id))
         if not issues:
             warnings.append(f"no issue has fingerprint {filters.fingerprint_id}")
-            return [], []
+            return [], [], ()
+        fingerprint = issues[0].fingerprint
         split = split_fingerprint_events(
             [
                 event
@@ -894,7 +901,20 @@ class QueryStore:
                 f"{split.unmatched_hits} of {split.hit_count} issue hits matched "
                 "no telemetry event"
             )
-        return split.selection, split.baseline
+        # Only when every hit is an event do the event fields follow from the
+        # issue. A bundle hit stands for the ordinary samples before its dump,
+        # and the tracker writes an OOM error event next to the bundle it
+        # dumps, so most real OOM issues mix both kinds of hit.
+        event_hits = all(
+            link.source_kind != "oom_bundle" for link in issues[0].evidence
+        )
+        return (
+            split.selection,
+            split.baseline,
+            issue_defining_fields(
+                fingerprint.kind, fingerprint.dimensions, event_hits=event_hits
+            ),
+        )
 
     def list_issues(
         self,

@@ -1863,9 +1863,98 @@ def test_compare_fingerprint_scope_uses_neighboring_events(tmp_path: Path) -> No
     assert result.selection.event_count == 1
     assert result.baseline.event_count == 5
     assert result.baseline.end_ns == 4
-    scores = {row.field: row.score for row in result.fields}
-    assert scores["event_type"] == scores["is_alert"] == pytest.approx(1.0)
+    compared = {row.field for row in result.fields} | {
+        row.field for row in result.skipped
+    }
+    defining = {"event_type", "is_alert", "severity", "context"}
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    assert set(result.as_dict()["excluded_fields"]) == set(result.excluded_fields)
     assert all(row.confidence == "low" for row in result.fields)
+
+
+def test_compare_collector_issue_leaves_out_its_defining_fields(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            reserved=900,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    compared = {row.field for row in result.fields}
+    defining = {
+        "collector_health_status",
+        "device_used_bytes",
+        "hidden_gap_bytes",
+        "backend",
+        "collector",
+    }
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    reserved = next(
+        row for row in result.fields if row.field == "allocator_reserved_bytes"
+    )
+    assert reserved.score == result.fields[0].score == pytest.approx(1.0)
+
+
+def test_compare_collector_issue_ranks_utilization_when_one_counter_is_partial(
+    tmp_path: Path,
+) -> None:
+    # The degraded collector drops device_used_bytes, but utilization_ratio
+    # is read from allocated bytes, which it still reports.
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    for index in range(40):
+        record = _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            allocated=600,
+            reserved=700,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        # Schema 4 lets a collector leave a counter it could not read empty.
+        record.update(schema_version=4, device_used_bytes=None)
+        records.append(record)
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert "utilization_ratio" not in result.excluded_fields
+    utilization = next(row for row in result.fields if row.field == "utilization_ratio")
+    assert utilization.selection_missing_ratio == 0.0
+    assert (utilization.selection_median, utilization.baseline_median) == (0.6, 0.1)
+    assert utilization.score == pytest.approx(1.0)
 
 
 _BUNDLE_CREATED_NS = int(datetime(2026, 5, 12, tzinfo=timezone.utc).timestamp()) * (
@@ -2013,6 +2102,102 @@ def test_compare_oom_event_issue_keeps_exact_matches(tmp_path: Path) -> None:
     assert result.selection.start_ns == 1_041
     assert result.baseline.event_count == 10
     assert not any("issue hits" in warning for warning in result.warnings)
+
+
+_OOM_EVENT_FIELDS = {"event_type", "is_alert", "severity", "context"}
+
+
+def _compared(result: Any) -> set[str]:
+    return {row.field for row in result.fields} | {row.field for row in result.skipped}
+
+
+def test_compare_oom_event_issue_leaves_out_what_its_error_events_share(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            event_type="error",
+            context="CUDA out of memory. Tried to allocate 2.00 GiB",
+            metadata={"backend": "cuda", "oom_reason": "torch.cuda.OutOfMemoryError"},
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert {link.source_kind for link in issue.evidence} == {"telemetry_json"}
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not _OOM_EVENT_FIELDS & _compared(result)
+    assert _OOM_EVENT_FIELDS <= set(result.excluded_fields)
+
+
+def test_compare_oom_bundle_issue_still_compares_the_event_fields(
+    tmp_path: Path,
+) -> None:
+    # Bundle hits are the ordinary samples before the dump, so their event
+    # type, alert flag, severity and message can differ from the baseline.
+    records = _seconds_before_bundle(120)
+    for record in records[-30:]:
+        record.update(event_type="warning", context="High fragmentation: 40.0%")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert not _OOM_EVENT_FIELDS & set(result.excluded_fields)
+    ranked = {row.field: row.score for row in result.fields}
+    assert _OOM_EVENT_FIELDS <= set(ranked)
+    assert ranked["event_type"] > 0
+
+
+def test_compare_oom_issue_with_a_bundle_and_its_error_event_keeps_event_fields(
+    tmp_path: Path,
+) -> None:
+    # The tracker writes an OOM error event with the reason and backend of
+    # the bundle it dumps, so both are hits of one issue. The selection is
+    # still mostly the bundle's ordinary samples, whose warnings before the
+    # dump are a real difference from the baseline.
+    records = _seconds_before_bundle(120)
+    for record in records[-30:]:
+        record.update(event_type="warning", context="High fragmentation: 40.0%")
+    records.append(
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - 500_000_000,
+            event_type="error",
+            context="OOM detected (message_pattern:out of memory)",
+            metadata={"backend": "cuda", "oom_reason": "message_pattern:out of memory"},
+        )
+    )
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert len(issue.evidence) == 2
+    assert {link.source_kind for link in issue.evidence} == {
+        "oom_bundle",
+        "telemetry_json",
+    }
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert not _OOM_EVENT_FIELDS & set(result.excluded_fields)
+    ranked = {row.field: row.score for row in result.fields}
+    assert _OOM_EVENT_FIELDS <= set(ranked)
+    assert ranked["event_type"] > 0
 
 
 def test_compare_unknown_fingerprint_warns_without_fields(tmp_path: Path) -> None:

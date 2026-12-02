@@ -17,6 +17,7 @@ from stormlog.outliers import (
     compare_events,
     describe_difference,
     describe_events,
+    issue_defining_fields,
     ks_statistic,
     split_events,
     split_fingerprint_events,
@@ -192,6 +193,146 @@ def test_rank_scope_excludes_rank_fields() -> None:
     assert "rank" not in compared
     assert "local_rank" not in compared
     assert "device_id" not in compared
+
+
+@pytest.mark.parametrize(
+    ("kind", "dimensions", "expected"),
+    [
+        (
+            "alert",
+            {
+                "event_type": "warning",
+                "severity": "warning",
+                "collector": "stormlog.cuda_tracker",
+                "backend": "cuda",
+                "category": "fragmentation",
+            },
+            (
+                "event_type",
+                "collector",
+                "backend",
+                "severity",
+                "is_alert",
+                "is_degraded_collector",
+                "context",
+            ),
+        ),
+        (
+            "collector_degradation",
+            {
+                "collector": "stormlog.cuda_tracker",
+                "backend": "cuda",
+                "health_status": "degraded",
+                "partial_fields": ["device_used_bytes", "not_a_field"],
+                "error_stem": "nvml error <n>",
+            },
+            (
+                "collector",
+                "backend",
+                "collector_health_status",
+                "collector_last_error_stem",
+                "is_degraded_collector",
+                "device_used_bytes",
+                "hidden_gap_bytes",
+            ),
+        ),
+        (
+            "oom",
+            {"backend": "cuda", "reason": "torch.cuda.OutOfMemoryError"},
+            ("backend",),
+        ),
+        (
+            "hidden_memory_anomaly",
+            {
+                "classification": "persistent_gap",
+                "severity": "warning",
+                "phase": "-",
+                "collector": "stormlog.cuda_tracker",
+                "backend": "cuda",
+            },
+            ("collector", "backend", "is_degraded_collector"),
+        ),
+    ],
+)
+def test_issue_defining_fields_follow_fingerprint_dimensions(
+    kind: str, dimensions: dict[str, Any], expected: tuple[str, ...]
+) -> None:
+    assert issue_defining_fields(kind, dimensions) == expected
+    assert set(expected) <= set(ELIGIBLE_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("event_hits", "expected"),
+    [
+        (False, ("backend",)),
+        (True, ("event_type", "backend", "severity", "is_alert", "context")),
+    ],
+)
+def test_oom_issue_from_error_events_leaves_out_what_they_share(
+    event_hits: bool, expected: tuple[str, ...]
+) -> None:
+    dimensions = {"backend": "cuda", "reason": "torch.cuda.OutOfMemoryError"}
+    assert issue_defining_fields("oom", dimensions, event_hits=event_hits) == expected
+    assert issue_defining_fields("alert", {}, event_hits=event_hits) == ("is_alert",)
+
+
+@pytest.mark.parametrize(
+    ("partial", "missing"),
+    [
+        (["device_used_bytes"], {"hidden_gap_bytes"}),
+        (
+            ["allocator_allocated_bytes"],
+            {"allocator_gap_bytes", "allocator_cache_ratio"},
+        ),
+        (
+            ["allocator_allocated_bytes", "device_used_bytes"],
+            {
+                "hidden_gap_bytes",
+                "allocator_gap_bytes",
+                "allocator_cache_ratio",
+                "utilization_ratio",
+            },
+        ),
+        (["device_total_bytes"], {"utilization_ratio"}),
+    ],
+)
+def test_partial_counters_leave_out_only_the_derived_fields_they_empty(
+    partial: list[str], missing: set[str]
+) -> None:
+    # utilization_ratio reads allocated bytes, or device used bytes when
+    # allocated is missing, so one of the two being partial leaves it intact.
+    derived = {
+        "hidden_gap_bytes",
+        "allocator_gap_bytes",
+        "utilization_ratio",
+        "fragmentation_ratio",
+        "allocator_cache_ratio",
+    }
+    defined = issue_defining_fields(
+        "collector_degradation", {"partial_fields": partial}
+    )
+    assert derived.intersection(defined) == missing
+
+
+def test_excluded_fields_are_listed_and_requested_ones_warn() -> None:
+    selection = _events(40, event_type="warning", reserved=900)
+    baseline = _events(40, reserved=150)
+    result = compare_events(
+        selection,
+        baseline,
+        scope="fingerprint",
+        excluded_fields=("event_type", "is_alert"),
+        fields=("event_type", "allocator_reserved_bytes"),
+    )
+    assert [row.field for row in result.fields] == ["allocator_reserved_bytes"]
+    assert result.excluded_fields == ("event_type", "is_alert")
+    assert result.as_dict()["excluded_fields"] == ["event_type", "is_alert"]
+    assert (
+        "not compared because the selection is defined by it: event_type"
+        in result.warnings
+    )
+    rank = compare_events(selection, baseline, scope="rank")
+    assert rank.excluded_fields == ("device_id", "rank", "local_rank")
 
 
 def test_field_restriction_and_limit() -> None:
