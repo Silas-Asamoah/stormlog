@@ -783,6 +783,20 @@ def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
     assert [event.timestamp_ns for event in split.baseline] == [70]
 
 
+def test_split_fingerprint_events_span_ignores_event_order() -> None:
+    # Span matching searches each session's events by time, so events loaded
+    # out of order, or interleaved with another session, must not matter.
+    times = [90, 10, 60, 30, 80, 0, 50, 20, 70, 40]
+    events = [_event(timestamp_ns=ts) for ts in times]
+    events += [_event(timestamp_ns=ts, session_id="session-b") for ts in times]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 95, span=(30, 70))], window_ns=10
+    )
+    assert sorted(event.timestamp_ns for event in split.selection) == [30, 40, 50, 60]
+    assert {event.session_id for event in split.selection} == {"session-a"}
+    assert sorted(event.timestamp_ns for event in split.baseline) == [20, 70]
+
+
 def test_describe_difference_formats_each_kind() -> None:
     selection = _events(40, reserved=3 * 1024**3, host="b")
     baseline = _events(40, reserved=1024**3, host="a")

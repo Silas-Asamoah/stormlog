@@ -22,7 +22,7 @@ of ``high`` or ``low`` with reasons.
 from __future__ import annotations
 
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -754,14 +754,44 @@ def _match_span_hits(
     matched: dict[int, list[int]],
 ) -> None:
     """Add the span events of each hit no exact event matched to ``matched``."""
+    timelines: dict[str | None, _Timeline] | None = None
     for hit_index, hit in enumerate(hits):
         if hit_index in matched or hit.span is None:
             continue
+        if timelines is None:
+            timelines = _session_timelines(candidates)
+        times, indices = timelines.get(hit.session_id, ([], []))
+        # Bisect to the span with its end included; covers_in_span decides
+        # the bounds and the rank.
+        first = bisect_left(times, hit.span[0])
+        last = bisect_right(times, hit.span[1])
         covered = [
-            index for index, event in enumerate(candidates) if hit.covers_in_span(event)
+            index
+            for index in indices[first:last]
+            if hit.covers_in_span(candidates[index])
         ]
         if covered:
             matched[hit_index] = covered
+
+
+_Timeline = tuple[list[int], list[int]]
+
+
+def _session_timelines(
+    candidates: Sequence[TelemetryEvent],
+) -> dict[str | None, _Timeline]:
+    """Return, per session, its event timestamps in order and their indices."""
+    by_session: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
+    for index, event in enumerate(candidates):
+        by_session[event.session_id].append((event.timestamp_ns, index))
+    timelines: dict[str | None, _Timeline] = {}
+    for session_id, entries in by_session.items():
+        entries.sort()
+        timelines[session_id] = (
+            [timestamp for timestamp, _index in entries],
+            [index for _timestamp, index in entries],
+        )
+    return timelines
 
 
 _Reach = tuple[list[int], list[int]]
