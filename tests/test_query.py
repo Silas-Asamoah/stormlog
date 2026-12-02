@@ -2075,6 +2075,29 @@ def test_compare_oom_bundle_issue_needs_a_window_shorter_than_its_events(
     assert (shorter.selection.event_count, shorter.baseline.event_count) == (3, 2)
 
 
+def test_compare_oom_issue_blames_the_span_when_another_hit_matched_nothing(
+    tmp_path: Path,
+) -> None:
+    # A second bundle's session has no telemetry, so its hit selects
+    # nothing. The events that were selected all came from the first
+    # bundle's span, so the span is still why nothing is left.
+    _write_json_events(tmp_path / "track.json", _seconds_before_bundle(60))
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+    _write_oom_bundle(tmp_path / "gone", session_id="session-gone")
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert len(issue.evidence) == 2
+
+    result = _compare_oom_issue(tmp_path)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (60, 0)
+    assert "1 of 2 issue hits matched no telemetry event" in result.warnings
+    assert any(
+        "the span before an OOM bundle took every event near it" in warning
+        for warning in result.warnings
+    )
+
+
 def test_compare_oom_issue_blames_the_span_only_when_it_took_every_event(
     tmp_path: Path,
 ) -> None:
