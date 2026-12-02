@@ -43,6 +43,7 @@ from .issues import (
 from .outliers import (
     ComparisonFilter,
     ComparisonResult,
+    IssueHit,
     compare_events,
     split_events,
     split_fingerprint_events,
@@ -879,19 +880,21 @@ class QueryStore:
         if not issues:
             warnings.append(f"no issue has fingerprint {filters.fingerprint_id}")
             return [], []
-        hits = [
-            (link.session_id, link.rank, link.timestamp_ns)
-            for link in issues[0].evidence
-        ]
-        return split_fingerprint_events(
+        split = split_fingerprint_events(
             [
                 event
                 for event in events
                 if filters.job_id is None or event.job_id == filters.job_id
             ],
-            hits,
+            [_issue_hit(link, filters.window_ns) for link in issues[0].evidence],
             window_ns=filters.window_ns,
         )
+        if split.unmatched_hits:
+            warnings.append(
+                f"{split.unmatched_hits} of {split.hit_count} issue hits matched "
+                "no telemetry event"
+            )
+        return split.selection, split.baseline
 
     def list_issues(
         self,
@@ -1433,6 +1436,56 @@ class QueryStore:
 def open(paths: Sequence[str | Path]) -> QueryStore:
     """Open one or more local artifact paths for in-process querying."""
     return QueryStore(ArtifactCatalog(paths))
+
+
+def _issue_hit(link: IssueEvidenceLink, window_ns: int) -> IssueHit:
+    """Locate one piece of issue evidence in the telemetry.
+
+    Telemetry-event evidence names its event exactly. An OOM flight-recorder
+    bundle is stamped with its creation time, which no event shares, so it
+    stands for the events it captured when the bundle kept them, and
+    otherwise for its session's events (of its rank, when known) in the
+    ``window_ns`` before the bundle was written. ``created_at_utc`` is kept
+    to the whole second, so the span runs one second past it.
+    """
+    if link.source_kind != "oom_bundle" or link.timestamp_ns is None:
+        return IssueHit(link.session_id, link.timestamp_ns, link.rank)
+    return IssueHit(
+        link.session_id,
+        link.timestamp_ns,
+        link.rank,
+        event_keys=_bundle_event_keys(link.bundle_path, link.session_id),
+        span=(
+            link.timestamp_ns - window_ns,
+            link.timestamp_ns + _BUNDLE_TIME_RESOLUTION_NS,
+        ),
+    )
+
+
+_BUNDLE_TIME_RESOLUTION_NS = 1_000_000_000
+
+
+def _bundle_event_keys(
+    bundle_path: str | None, session_id: str | None
+) -> frozenset[tuple[int | None, int]]:
+    """Return ``(rank, timestamp_ns)`` of the session events a bundle captured."""
+    if bundle_path is None:
+        return frozenset()
+    try:
+        records = json.loads((Path(bundle_path) / "events.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(records, list):
+        return frozenset()
+    keys: set[tuple[int | None, int]] = set()
+    for record in records:
+        try:
+            event = telemetry_event_from_record(record, default_session_id=session_id)
+        except (TypeError, ValueError):
+            continue
+        if event.session_id == session_id:
+            keys.add((event.rank, event.timestamp_ns))
+    return frozenset(keys)
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:

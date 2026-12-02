@@ -85,9 +85,12 @@ def _write_oom_bundle(
     session_id: str,
     session_status: str | None = SESSION_STATUS_INTERRUPTED,
     created_at_utc: str = "2026-05-12T00:00:00Z",
+    events: list[dict[str, Any]] | None = None,
 ) -> Path:
     bundle = root / "oom_dump_20260512T000000Z_123_cuda_1"
     bundle.mkdir(parents=True)
+    if events is not None:
+        (bundle / "events.json").write_text(json.dumps(events), encoding="utf-8")
     manifest = {
         "schema_version": 2,
         "bundle_name": bundle.name,
@@ -1863,6 +1866,153 @@ def test_compare_fingerprint_scope_uses_neighboring_events(tmp_path: Path) -> No
     scores = {row.field: row.score for row in result.fields}
     assert scores["event_type"] == scores["is_alert"] == pytest.approx(1.0)
     assert all(row.confidence == "low" for row in result.fields)
+
+
+_BUNDLE_CREATED_NS = int(datetime(2026, 5, 12, tzinfo=timezone.utc).timestamp()) * (
+    1_000_000_000
+)
+
+
+def _oom_bundle_issue_comparison(
+    tmp_path: Path,
+    records: list[dict[str, Any]],
+    bundle_events: list[dict[str, Any]] | None = None,
+) -> Any:
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom", events=bundle_events)
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert [link.source_kind for link in issue.evidence] == ["oom_bundle"]
+    return store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+
+def _seconds_before_bundle(count: int, *, rank: int = 0) -> list[dict[str, Any]]:
+    return [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - (count - 1 - index) * 1_000_000_000,
+            rank=rank,
+        )
+        for index in range(count)
+    ]
+
+
+def test_compare_oom_bundle_issue_selects_the_span_before_the_dump(
+    tmp_path: Path,
+) -> None:
+    records = _seconds_before_bundle(120)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert result.selection.event_count == 61
+    assert result.selection.end_ns == _BUNDLE_CREATED_NS
+    assert result.selection.start_ns == _BUNDLE_CREATED_NS - 60 * 1_000_000_000
+    assert result.baseline.event_count == 59
+    assert not any("issue hits" in warning for warning in result.warnings)
+
+
+def test_compare_oom_bundle_issue_prefers_the_events_it_captured(
+    tmp_path: Path,
+) -> None:
+    records = _seconds_before_bundle(120)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records, records[-5:-2])
+
+    assert result.selection.event_count == 3
+    assert result.selection.end_ns == records[-3]["timestamp_ns"]
+    assert result.baseline.event_count == 62
+
+
+def test_compare_oom_bundle_issue_skips_captured_events_of_other_sessions(
+    tmp_path: Path,
+) -> None:
+    # A bundle may hold events of other sessions; only those of its own
+    # session name the issue's events, even where the timestamps coincide.
+    records = _seconds_before_bundle(120)
+    other = dict(records[20], session_id="session-other")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records, [other, *records[-3:]])
+
+    assert result.selection.event_count == 3
+    assert result.selection.start_ns == records[-3]["timestamp_ns"]
+
+
+def test_compare_oom_bundle_issue_reaches_from_the_events_in_telemetry(
+    tmp_path: Path,
+) -> None:
+    # The bundle kept the last 100 s, but the telemetry stops 50 s before the
+    # dump and resumes 5 s after it. The baseline reaches 60 s around the
+    # events actually selected, not around the ones the telemetry lacks.
+    records = _seconds_before_bundle(120)
+    after = [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS + seconds * 1_000_000_000,
+        )
+        for seconds in range(5, 21)
+    ]
+
+    result = _oom_bundle_issue_comparison(
+        tmp_path, records[:-50] + after, records[-100:]
+    )
+
+    assert result.selection.event_count == 50
+    assert result.selection.end_ns == records[-51]["timestamp_ns"]
+    assert result.baseline.event_count == 26
+    assert result.baseline.end_ns == _BUNDLE_CREATED_NS + 10 * 1_000_000_000
+
+
+def test_compare_oom_bundle_issue_without_nearby_telemetry_warns(
+    tmp_path: Path,
+) -> None:
+    records = [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - 3_600_000_000_000 + index,
+        )
+        for index in range(40)
+    ]
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert result.selection.event_count == 0
+    assert "1 of 1 issue hits matched no telemetry event" in result.warnings
+
+
+def test_compare_oom_event_issue_keeps_exact_matches(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = [
+        _event_record(session_id="session-a", timestamp_ns=1_000 + 2 * index)
+        for index in range(40)
+    ]
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=1_041,
+            event_type="error",
+            metadata={"backend": "cuda", "oom_reason": "torch.cuda.OutOfMemoryError"},
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=10,
+        )
+    )
+
+    assert result.selection.event_count == 1
+    assert result.selection.start_ns == 1_041
+    assert result.baseline.event_count == 10
+    assert not any("issue hits" in warning for warning in result.warnings)
 
 
 def test_compare_unknown_fingerprint_warns_without_fields(tmp_path: Path) -> None:
