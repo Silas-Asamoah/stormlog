@@ -181,6 +181,25 @@ def test_larger_value_score_shows_medians_and_a_tie_shows_both() -> None:
     assert row.statistic == pytest.approx(row.missing_delta) == pytest.approx(0.5)
 
 
+def test_context_counts_messages_that_differ_only_in_numbers_once() -> None:
+    selection = [
+        replace(event, context=f"High fragmentation: {40 + index * 0.1:.1f}%")
+        for index, event in enumerate(_events(40, event_type="warning"))
+    ]
+    selection[0] = replace(selection[0], context="ptr 0xdeadbeef freed")
+    selection[1] = replace(selection[1], context="ptr 0x1f freed")
+    baseline = _events(40)
+    result = compare_events(selection, baseline, scope="window", max_values=5)
+    context = _field(result, "context")
+    counts = {share.value: share.selection_count for share in context.top_values}
+    assert counts == {
+        "high fragmentation: <num>": 38,
+        "ptr <hex> freed": 2,
+        MISSING_VALUE: 0,
+    }
+    assert "context" not in {row.field for row in result.skipped}
+
+
 def test_missing_categorical_value_is_its_own_category() -> None:
     selection = _events(40)
     baseline = _events(40, metadata={"collector_health_status": "healthy"})
