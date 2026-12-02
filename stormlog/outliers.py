@@ -120,6 +120,71 @@ SCOPE_DEFINING_FIELDS: Mapping[ComparisonScope, tuple[str, ...]] = {
     "fingerprint": (),
 }
 
+# A grouped issue is defined by its kind and fingerprint dimensions, so the
+# fields they determine score about 1.0 on the issue's own events without
+# explaining anything. Each dimension maps to the eligible fields it fixes;
+# a dimension with no eligible counterpart maps to nothing.
+_COLLECTOR_FIELDS = ("collector", "is_degraded_collector")
+ISSUE_DIMENSION_FIELDS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
+    "alert": {
+        "event_type": ("event_type",),
+        "severity": ("severity",),
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+        "category": ("context",),
+    },
+    "collector_degradation": {
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+        "health_status": ("collector_health_status",),
+        "error_stem": ("collector_last_error_stem",),
+    },
+    "oom": {"backend": ("backend",), "reason": ()},
+    "hidden_memory_anomaly": {
+        "classification": (),
+        "severity": (),
+        "phase": (),
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+    },
+}
+ISSUE_KIND_FIELDS: Mapping[str, tuple[str, ...]] = {"alert": ("is_alert",)}
+
+# An OOM issue found from OOM error events has those error events as its
+# hits, each carrying the out-of-memory message, so the event type, alert
+# flag, severity and message are the same on every hit. Hits from a
+# flight-recorder bundle are the ordinary samples before the dump, where
+# these fields still vary, so they apply only when some hit is an event.
+ISSUE_EVENT_HIT_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "oom": ("event_type", "is_alert", "severity", "context"),
+}
+
+# The raw counters each derived numeric field is computed from, as groups
+# of alternatives: a collector that reports every counter of some group as
+# partial leaves the derived field missing too. utilization_ratio divides
+# the allocated bytes, or the device's used bytes when allocated is not
+# available, by the device total, so it is missing only when the total is
+# partial or both of the others are.
+_DERIVED_FIELD_INPUTS: Mapping[str, tuple[tuple[str, ...], ...]] = {
+    "hidden_gap_bytes": (("device_used_bytes",), ("allocator_reserved_bytes",)),
+    "allocator_gap_bytes": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+    "utilization_ratio": (
+        ("allocator_allocated_bytes", "device_used_bytes"),
+        ("device_total_bytes",),
+    ),
+    "fragmentation_ratio": (
+        ("allocator_inactive_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+    "allocator_cache_ratio": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+}
+
 _REQUIRED_SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
     "rank": ("rank",),
     "window": ("session_id", "time_start_ns", "time_end_ns"),
@@ -307,7 +372,11 @@ class SkippedField:
 
 @dataclass(frozen=True)
 class ComparisonResult:
-    """Ranked fields that separate a selection from its baseline."""
+    """Ranked fields that separate a selection from its baseline.
+
+    ``excluded_fields`` lists the eligible fields left out because the
+    scope or the compared issue defines them.
+    """
 
     scope: ComparisonScope
     selection: ComparisonGroup
@@ -316,6 +385,7 @@ class ComparisonResult:
     skipped: Sequence[SkippedField] = ()
     criteria: Mapping[str, Any] = field(default_factory=dict)
     warnings: Sequence[str] = ()
+    excluded_fields: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-safe dictionary."""
@@ -328,6 +398,7 @@ class ComparisonResult:
             "baseline": self.baseline.as_dict(),
             "fields": [row.as_dict() for row in self.fields],
             "skipped": [row.as_dict() for row in self.skipped],
+            "excluded_fields": list(self.excluded_fields),
             "warnings": list(self.warnings),
         }
 
@@ -653,6 +724,7 @@ def compare_events(
     limit: int | None = None,
     criteria: Mapping[str, Any] | None = None,
     warnings: Sequence[str] = (),
+    excluded_fields: Sequence[str] = (),
 ) -> ComparisonResult:
     """Rank the fields whose distributions differ most between two event sets.
 
@@ -670,6 +742,9 @@ def compare_events(
         limit: Keeps only the highest scoring fields.
         criteria: Echoed back in the result so it can be reproduced.
         warnings: Caller warnings to carry into the result.
+        excluded_fields: Further fields not to compare, beyond those the
+            scope defines; fingerprint scope passes the fields that define
+            the compared issue (see :func:`issue_defining_fields`).
 
     Returns:
         The ranked comparison. Either side being empty yields no fields and
@@ -681,8 +756,11 @@ def compare_events(
     _validate_tuning(
         fields=fields, max_values=max_values, min_events=min_events, limit=limit
     )
-    all_warnings = list(warnings) + _size_warnings(
-        len(selection), len(baseline), min_events
+    excluded = _excluded_fields(scope, excluded_fields)
+    all_warnings = (
+        list(warnings)
+        + _size_warnings(len(selection), len(baseline), min_events)
+        + _excluded_request_warnings(fields, excluded)
     )
     ranked: list[FieldComparison] = []
     skipped: list[SkippedField] = []
@@ -690,7 +768,7 @@ def compare_events(
         ranked, skipped = _rank_fields(
             _field_table(selection),
             _field_table(baseline),
-            names=_compared_fields(scope, fields),
+            names=_compared_fields(fields, excluded),
             max_values=max_values,
             min_events=min_events,
         )
@@ -702,6 +780,7 @@ def compare_events(
         skipped=skipped,
         criteria=dict(criteria or {}),
         warnings=all_warnings,
+        excluded_fields=excluded,
     )
 
 
@@ -739,10 +818,70 @@ def _size_warnings(selected: int, baseline: int, min_events: int) -> list[str]:
     return warnings
 
 
-def _compared_fields(scope: ComparisonScope, fields: Sequence[str]) -> list[str]:
+def issue_defining_fields(
+    kind: str, dimensions: Mapping[str, Any], *, event_hits: bool = False
+) -> tuple[str, ...]:
+    """Return the eligible fields a grouped issue's fingerprint determines.
+
+    Every hit of an issue shares its kind and fingerprint dimensions, so the
+    fields they fix separate the issue's events from their neighbors by
+    definition. A collector-degradation issue also lists the counters its
+    collector reported as partial; those, and the derived fields computed
+    from them, are missing on its events by definition.
+
+    Args:
+        kind: The issue kind, such as ``alert`` or ``oom``.
+        dimensions: The fingerprint dimensions of the issue.
+        event_hits: Whether any hit of the issue is a telemetry event itself
+            rather than a flight-recorder bundle. An OOM issue found from
+            OOM error events then also fixes the fields in
+            :data:`ISSUE_EVENT_HIT_FIELDS`.
+
+    Returns:
+        The fields to leave out, in eligible-field order.
+    """
+    defined = set(ISSUE_KIND_FIELDS.get(kind, ()))
+    if event_hits:
+        defined.update(ISSUE_EVENT_HIT_FIELDS.get(kind, ()))
+    for dimension, names in ISSUE_DIMENSION_FIELDS.get(kind, {}).items():
+        if dimension in dimensions:
+            defined.update(names)
+    if kind == "collector_degradation":
+        defined.update(_partial_counter_fields(dimensions.get("partial_fields")))
+    return tuple(name for name in ELIGIBLE_FIELDS if name in defined)
+
+
+def _partial_counter_fields(partial: object) -> set[str]:
+    if not isinstance(partial, (list, tuple)):
+        return set()
+    counters = {str(name) for name in partial}
+    derived = {
+        name
+        for name, groups in _DERIVED_FIELD_INPUTS.items()
+        if any(counters.issuperset(group) for group in groups)
+    }
+    return counters.intersection(ELIGIBLE_FIELDS) | derived
+
+
+def _excluded_fields(scope: ComparisonScope, extra: Sequence[str]) -> tuple[str, ...]:
+    excluded = set(SCOPE_DEFINING_FIELDS[scope]) | set(extra)
+    return tuple(name for name in ELIGIBLE_FIELDS if name in excluded)
+
+
+def _excluded_request_warnings(
+    fields: Sequence[str], excluded: Sequence[str]
+) -> list[str]:
+    left_out = [name for name in ELIGIBLE_FIELDS if name in fields and name in excluded]
+    if not left_out:
+        return []
+    return [
+        f"not compared because the selection is defined by it: {', '.join(left_out)}"
+    ]
+
+
+def _compared_fields(fields: Sequence[str], excluded: Sequence[str]) -> list[str]:
     requested = set(fields) if fields else set(ELIGIBLE_FIELDS)
-    excluded = set(SCOPE_DEFINING_FIELDS[scope])
-    return [name for name in ELIGIBLE_FIELDS if name in requested - excluded]
+    return [name for name in ELIGIBLE_FIELDS if name in requested - set(excluded)]
 
 
 def _field_table(events: Sequence[TelemetryEvent]) -> dict[str, list[object]]:
@@ -949,6 +1088,9 @@ __all__ = [
     "DEFAULT_MIN_EVENTS",
     "DEFAULT_NEIGHBOR_WINDOW_NS",
     "ELIGIBLE_FIELDS",
+    "ISSUE_DIMENSION_FIELDS",
+    "ISSUE_EVENT_HIT_FIELDS",
+    "ISSUE_KIND_FIELDS",
     "MISSING_VALUE",
     "NUMERIC_FIELDS",
     "SCOPE_DEFINING_FIELDS",
@@ -967,6 +1109,7 @@ __all__ = [
     "compare_events",
     "describe_difference",
     "describe_events",
+    "issue_defining_fields",
     "ks_statistic",
     "split_events",
     "split_fingerprint_events",

@@ -273,6 +273,10 @@ def _query_compare(
         f"Selection: {result.selection.event_count} events; "
         f"baseline: {result.baseline.event_count} events"
     )
+    if result.excluded_fields:
+        print(
+            f"Not compared (defines the selection): {', '.join(result.excluded_fields)}"
+        )
     _emit_rows(
         [_comparison_table_row(row) for row in result.fields],
         output_mode,
