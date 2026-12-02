@@ -34,6 +34,26 @@ peaks and counts, not the value distributions a comparison needs.
 | `session` | events of `--session` | events of each `--baseline-session`, or of every other loaded session; `--job-id` narrows both |
 | `fingerprint` | events behind one grouped issue from `stormlog query issues` | other events of the same session within `--window-ns` (default 60 s) of an issue hit |
 
+### Events Behind An Issue
+
+Most issue hits are telemetry events themselves (an alert, an OOM error
+event, a degraded sample), and fingerprint scope selects exactly those
+events. An OOM issue found from a flight-recorder bundle is different: the
+bundle is stamped with the time it was written, which no event shares, and
+it names no rank. For such a hit Stormlog selects:
+
+1. the events the bundle captured (its `events.json`), when the loaded
+   telemetry holds them; the bundle records the session, rank and timestamp
+   of each, so they match exactly;
+2. otherwise the events of the bundle's session in the `--window-ns` before
+   the bundle was written, up to one second after its `created_at_utc`,
+   which is kept to the whole second.
+
+The baseline is the other events of the session within `--window-ns` of the
+first and last selected event of each hit. A hit that matches no event at
+all, such as a bundle whose session has no telemetry nearby, is counted in a
+warning: `N of M issue hits matched no telemetry event`.
+
 In Python, the same comparison is `QueryStore.compare`:
 
 ```python
