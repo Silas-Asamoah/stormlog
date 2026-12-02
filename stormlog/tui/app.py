@@ -2036,9 +2036,6 @@ class GPUMemoryProfilerTUI(App):
             self.log_diagnostics_message("Diagnostics", warning)
 
     def _clear_diagnostics_views(self) -> None:
-        # A comparison of the events being replaced must not fill the table
-        # after it is cleared.
-        self.workers.cancel_group(self, _DIAGNOSTICS_COMPARE_GROUP)
         self.diagnostics_rank_table.update_rows([])
         self.diagnostics_anomaly_table.update_rows([])
         self.diagnostics_compare_table.update_rows([])
