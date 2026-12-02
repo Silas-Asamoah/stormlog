@@ -385,6 +385,14 @@ def test_diagnostics_compare_rank_ranks_fields_against_other_ranks() -> None:
             assert "rank" not in fields
             diagnostics_text = _log_text(app.diagnostics_log)
             assert "Rank 1: 3 events vs 3 from ranks 0." in diagnostics_text
+            assert (
+                "Selection ran on: host host; device_id 1; rank 1; local_rank 1; "
+                "world_size 2"
+            ) in diagnostics_text
+            assert "Baseline ran on: host host; device_id 0; rank 0;" in (
+                diagnostics_text
+            )
+            assert "host" not in fields and "device_id" not in fields
             assert "every field is low confidence" in diagnostics_text
 
     asyncio.run(scenario())
