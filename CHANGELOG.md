@@ -42,6 +42,17 @@ the flaky benchmark memory gates
   fields are skipped with a reason, and small or sparse sides are marked low
   confidence. The TUI Diagnostics tab gains `Compare Rank`. See
   `docs/outlier_comparison.md`.
+  Fingerprint scope selects the events an OOM flight-recorder bundle
+  captured, or its session's events in the window before the dump, and warns
+  about issue hits that match no event; it leaves out the fields the issue's
+  kind and fingerprint dimensions define, listed in `excluded_fields`. A
+  selection flag the scope does not use exits 2, `criteria` echo only what
+  was applied, and an empty side's warning names the filter that matched
+  nothing. Rank and session scopes list each side's host, device, rank,
+  local rank and world size instead of ranking them. A numeric row is
+  described by what earned its score (values or missing ratios), the TUI
+  table gains a Missing column, and `context` has its numbers and hex
+  replaced before values are counted.
 - Prometheus export for `stormlog infer profile` (#220). `--prometheus-listen
   HOST:PORT` serves Stormlog's own measurements at `/metrics` while the run
   lasts (with `--prometheus-linger` for a final scrape), and
