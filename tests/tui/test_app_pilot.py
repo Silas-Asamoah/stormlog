@@ -424,18 +424,29 @@ def test_diagnostics_compare_table_shows_missing_and_empty_results(
             rows = [table.get_row_at(index) for index in range(table.row_count)]
             assert all(row[-1] == "0% vs 0%" for row in rows)
 
+            # The rank filter hides rank 0, so the reason names the ranks
+            # shown rather than claiming no other rank has events.
+            app._diagnostics_selected_ranks = {1}
+            await _click_compare(pilot, app)
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert cells[0] == "Comparison ran; no fields to rank."
+            assert (
+                "baseline has no events (no events among the ranks shown have a "
+                "rank other than 1); nothing to compare"
+            ) in cells
+
+            app._diagnostics_selected_ranks = None
             app._diagnostics_events = [
                 event for event in app._diagnostics_events if event.rank == 1
             ]
             await _click_compare(pilot, app)
             cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
-            assert cells[0] == "Comparison ran; no fields to rank."
             assert (
                 "baseline has no events (no events have a rank other than 1); "
                 "nothing to compare"
             ) in cells
 
-            def _fail(events: list[Any], rank: int) -> Any:
+            def _fail(events: list[Any], rank: int, rank_filtered: bool) -> Any:
                 raise ValueError("bad comparison input")
 
             monkeypatch.setattr(appmod, "_compare_rank_with_rest", _fail)
@@ -458,12 +469,12 @@ def test_diagnostics_compare_shows_the_latest_click(
     held_done = threading.Event()
     compare_rank = appmod._compare_rank_with_rest
 
-    def _held_for_rank_1(events: list[Any], rank: int) -> Any:
+    def _held_for_rank_1(events: list[Any], rank: int, rank_filtered: bool) -> Any:
         if rank != 1:
-            return compare_rank(events, rank)
+            return compare_rank(events, rank, rank_filtered)
         try:
             release.wait(timeout=10)
-            return compare_rank(events, rank)
+            return compare_rank(events, rank, rank_filtered)
         finally:
             held_done.set()
 
