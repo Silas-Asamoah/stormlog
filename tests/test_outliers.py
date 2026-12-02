@@ -78,7 +78,7 @@ def _field(result: Any, name: str) -> Any:
 
 
 def test_ks_statistic_matches_scipy() -> None:
-    rng = np.random.default_rng(114)
+    rng = np.random.default_rng(12345)
     first = rng.normal(0, 1, 200)
     second = rng.normal(0.5, 2, 150)
     expected = stats.ks_2samp(first, second).statistic
@@ -269,6 +269,29 @@ def test_high_cardinality_and_constant_fields_are_skipped() -> None:
     assert skipped["event_type"].reason == "constant"
     assert skipped["allocator_active_bytes"].reason == "no_data"
     assert "host" not in {row.field for row in result.fields}
+
+
+def test_field_with_exactly_max_values_distinct_values_is_ranked() -> None:
+    selection = [_event(host=f"host-{index % 3}") for index in range(30)]
+    baseline = [_event(host=f"host-{index % 2 + 3}") for index in range(30)]
+    at_limit = compare_events(selection, baseline, scope="window", max_values=5)
+    assert _field(at_limit, "host").score == pytest.approx(1.0)
+    over_limit = compare_events(selection, baseline, scope="window", max_values=4)
+    skipped = {row.field: row for row in over_limit.skipped}
+    assert skipped["host"].reason == "high_cardinality"
+    assert skipped["host"].distinct_values == 5
+
+
+def test_split_events_rank_scope_honors_job_id() -> None:
+    events = [_event(rank=1), _event(rank=0)]
+    events += [
+        replace(event, job_id="job-b") for event in (_event(rank=1), _event(rank=0))
+    ]
+    selection, baseline = split_events(
+        ComparisonFilter(scope="rank", rank=1, job_id="job-a"), events
+    )
+    assert [event.job_id for event in selection] == ["job-a"]
+    assert [event.job_id for event in baseline] == ["job-a"]
 
 
 def test_small_baseline_is_low_confidence_with_warning() -> None:
