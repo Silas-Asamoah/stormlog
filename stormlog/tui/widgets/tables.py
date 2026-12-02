@@ -196,13 +196,26 @@ class OutlierComparisonTable(DataTable):
     def on_mount(self) -> None:
         if not self.columns:
             self.add_columns(
-                "Field", "Kind", "Score", "Confidence", "Largest Difference"
+                "Field",
+                "Kind",
+                "Score",
+                "Confidence",
+                "Largest Difference",
+                "Missing",
             )
 
-    def update_rows(self, rows: Sequence[FieldComparison]) -> None:
+    def update_rows(
+        self,
+        rows: Sequence[FieldComparison],
+        *,
+        empty_message: str = "No comparison yet.",
+        notes: Sequence[str] = (),
+    ) -> None:
+        """Show ranked fields, or ``empty_message`` and ``notes`` when none."""
         self.clear()
         if not rows:
-            self.add_row("-", "-", "-", "-", "No comparison yet.")
+            for message in (empty_message, *notes):
+                self.add_row("-", "-", "-", "-", message, "-")
             return
 
         for row in rows:
@@ -212,6 +225,7 @@ class OutlierComparisonTable(DataTable):
                 f"{row.score:.3f}",
                 row.confidence,
                 describe_difference(row),
+                f"{row.selection_missing_ratio:.0%} vs {row.baseline_missing_ratio:.0%}",
             )
 
 

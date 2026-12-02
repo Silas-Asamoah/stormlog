@@ -351,7 +351,9 @@ class FieldComparison:
     """How strongly one field separates the selection from the baseline.
 
     ``top_values`` is set for categorical fields; the median and p95 pairs
-    are set for numeric fields.
+    are set for numeric fields, and ``statistic`` holds their
+    Kolmogorov-Smirnov statistic over present values, so a reader can tell
+    whether the score came from the values or from the missing ratios.
     """
 
     field: str
@@ -368,6 +370,12 @@ class FieldComparison:
     baseline_median: float | None = None
     selection_p95: float | None = None
     baseline_p95: float | None = None
+    statistic: float | None = None
+
+    @property
+    def missing_delta(self) -> float:
+        """Absolute difference between the two sides' missing ratios."""
+        return abs(self.selection_missing_ratio - self.baseline_missing_ratio)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the field comparison to a JSON-safe dictionary."""
@@ -386,6 +394,7 @@ class FieldComparison:
             "baseline_median": self.baseline_median,
             "selection_p95": self.selection_p95,
             "baseline_p95": self.baseline_p95,
+            "statistic": self.statistic,
         }
 
 
@@ -765,22 +774,29 @@ def _within_reach(reach: Mapping[str | None, _Reach], event: TelemetryEvent) -> 
 def describe_difference(row: FieldComparison) -> str:
     """Return a one-line, human-readable summary of a field's difference.
 
-    Categorical fields show the value whose share changed most; numeric fields
-    show the two medians, in bytes for byte counters, or the missing ratios
-    when one side has no values.
+    Categorical fields show the value whose share changed most. Numeric
+    fields describe what earned their score: the two medians (in bytes for
+    byte counters) when the values differ more than the missing ratios do,
+    the missing ratios when those differ more or one side has no values, and
+    both, medians first, when the two are equal and above zero.
     """
     if row.top_values:
         top = row.top_values[0]
         return f"{top.value}: {top.selection_share:.0%} vs {top.baseline_share:.0%}"
+    missing = (
+        f"missing {row.selection_missing_ratio:.0%} "
+        f"vs {row.baseline_missing_ratio:.0%}"
+    )
     if row.selection_median is None or row.baseline_median is None:
-        return (
-            f"missing {row.selection_missing_ratio:.0%} "
-            f"vs {row.baseline_missing_ratio:.0%}"
-        )
-    return (
+        return missing
+    medians = (
         f"median {_format_value(row.field, row.selection_median)} "
         f"vs {_format_value(row.field, row.baseline_median)}"
     )
+    statistic = row.score if row.statistic is None else row.statistic
+    if math.isclose(row.missing_delta, statistic, abs_tol=1e-9):
+        return f"{medians}; {missing}" if statistic > 0 else medians
+    return missing if row.missing_delta > statistic else medians
 
 
 def _format_value(name: str, value: float) -> str:
@@ -1112,6 +1128,7 @@ def _numeric_comparison(
         field=name,
         kind="numeric",
         score=max(statistic, missing_delta),
+        statistic=statistic,
         **support,
         selection_median=_percentile(selected, 50),
         baseline_median=_percentile(reference, 50),

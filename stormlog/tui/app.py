@@ -1625,8 +1625,18 @@ class GPUMemoryProfilerTUI(App):
             for event in self._diagnostics_events
             if visible is None or event.rank in visible
         ]
-        result = await asyncio.to_thread(_compare_rank_with_rest, events, rank)
-        self.diagnostics_compare_table.update_rows(list(result.fields))
+        try:
+            result = await asyncio.to_thread(_compare_rank_with_rest, events, rank)
+        except Exception as exc:
+            message = f"Comparison failed: {exc}"
+            self.diagnostics_compare_table.update_rows([], empty_message=message)
+            self.log_diagnostics_message("Compare", message)
+            return
+        self.diagnostics_compare_table.update_rows(
+            list(result.fields),
+            empty_message="Comparison ran; no fields to rank.",
+            notes=list(result.warnings),
+        )
         summary = (
             f"Rank {rank}: {result.selection.event_count} events vs "
             f"{result.baseline.event_count} from ranks "

@@ -145,6 +145,39 @@ def test_missing_values_drive_numeric_score() -> None:
     assert "sparse_field" in reserved.reasons
 
 
+def test_score_from_missing_values_is_described_as_missing_ratios() -> None:
+    selection = _events(20, reserved=None) + _events(20, reserved=150)
+    baseline = _events(40, reserved=150)
+    reserved = _field(
+        compare_events(selection, baseline, scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert describe_difference(reserved) == "missing 50% vs 0%"
+    assert reserved.statistic == 0.0
+    assert reserved.as_dict()["statistic"] == 0.0
+
+
+def test_larger_value_score_shows_medians_and_a_tie_shows_both() -> None:
+    selection = _events(20, reserved=None) + _events(20, reserved=900)
+    baseline = _events(40, reserved=150)
+    reserved = _field(
+        compare_events(selection, baseline, scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert (reserved.statistic, reserved.missing_delta) == (1.0, 0.5)
+    assert describe_difference(reserved) == "median 900.00 B vs 150.00 B"
+    tied = _events(20, reserved=None) + _events(10, reserved=900)
+    tied += _events(10, reserved=150)
+    row = _field(
+        compare_events(tied, _events(40, reserved=150), scope="window"),
+        "allocator_reserved_bytes",
+    )
+    assert describe_difference(row) == (
+        "median 525.00 B vs 150.00 B; missing 50% vs 0%"
+    )
+    assert row.statistic == pytest.approx(row.missing_delta) == pytest.approx(0.5)
+
+
 def test_missing_categorical_value_is_its_own_category() -> None:
     selection = _events(40)
     baseline = _events(40, metadata={"collector_health_status": "healthy"})

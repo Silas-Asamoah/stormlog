@@ -349,6 +349,59 @@ def test_diagnostics_compare_rank_ranks_fields_against_other_ranks() -> None:
     asyncio.run(scenario())
 
 
+def test_diagnostics_compare_table_shows_missing_and_empty_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        app = GPUMemoryProfilerTUI()
+        async with app.run_test(headless=True, size=(140, 44)) as pilot:
+            await pilot.pause()
+            app.query_one(TabbedContent).active = _tab_id_by_title(app, "Diagnostics")
+            await pilot.pause()
+            table = app.diagnostics_compare_table
+            labels = [str(column.label) for column in table.columns.values()]
+            assert labels[-1] == "Missing"
+
+            session = _StubTrackerSession()
+            session.telemetry_events = [
+                _make_event(rank, 1.0 + index) for rank in (0, 1) for index in range(3)
+            ]
+            app.tracker_session = session  # type: ignore[assignment, unused-ignore]
+            app._get_or_create_tracker_session = lambda: session  # type: ignore[assignment, method-assign, return-value, unused-ignore]
+            await pilot.click("#btn-diag-load-live")
+            await pilot.pause()
+            app._diagnostics_active_rank = 1
+            await pilot.click("#btn-diag-compare-rank")
+            await pilot.pause()
+            rows = [table.get_row_at(index) for index in range(table.row_count)]
+            assert all(row[-1] == "0% vs 0%" for row in rows)
+
+            app._diagnostics_events = [
+                event for event in app._diagnostics_events if event.rank == 1
+            ]
+            await pilot.click("#btn-diag-compare-rank")
+            await pilot.pause()
+            cells = [table.get_row_at(index)[4] for index in range(table.row_count)]
+            assert cells[0] == "Comparison ran; no fields to rank."
+            assert (
+                "baseline has no events (no events have a rank other than 1); "
+                "nothing to compare"
+            ) in cells
+
+            def _fail(events: list[Any], rank: int) -> Any:
+                raise ValueError("bad comparison input")
+
+            monkeypatch.setattr(appmod, "_compare_rank_with_rest", _fail)
+            await pilot.click("#btn-diag-compare-rank")
+            await pilot.pause()
+            assert table.get_row_at(0)[4] == "Comparison failed: bad comparison input"
+            assert "Comparison failed: bad comparison input" in _log_text(
+                app.diagnostics_log
+            )
+
+    asyncio.run(scenario())
+
+
 def test_diagnostics_refresh_passes_markers_to_timeline_renderer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
