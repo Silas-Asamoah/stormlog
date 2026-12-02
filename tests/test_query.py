@@ -2026,10 +2026,10 @@ def test_compare_oom_bundle_issue_says_why_the_baseline_is_empty(
 
     assert (result.selection.event_count, result.baseline.event_count) == (60, 0)
     assert (
-        "baseline has no events (every event within window_ns=60000000000 of "
-        "the issue lies in the span before its OOM bundle and was selected; a "
-        "smaller --window-ns shortens the span and leaves the earlier events "
-        "as the baseline); nothing to compare"
+        "baseline has no events (the span before an OOM bundle took every "
+        "event near it (window_ns=60000000000); a --window-ns shorter than "
+        "the events before the dump leaves the earlier ones as the "
+        "baseline); nothing to compare"
     ) in result.warnings
     store = query_api.open([tmp_path])
     issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
@@ -2041,6 +2041,71 @@ def test_compare_oom_bundle_issue_says_why_the_baseline_is_empty(
         )
     )
     assert (narrow.selection.event_count, narrow.baseline.event_count) == (11, 10)
+
+
+def _compare_oom_issue(root: Path, window_ns: int | None = None) -> Any:
+    store = query_api.open([root])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    return store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=window_ns,
+        )
+    )
+
+
+def test_compare_oom_bundle_issue_needs_a_window_shorter_than_its_events(
+    tmp_path: Path,
+) -> None:
+    # The session's events cover only the last 4 s before the dump. A
+    # smaller window that still spans them all selects them all again; only
+    # a window shorter than those 4 s leaves earlier events as the baseline.
+    _write_json_events(tmp_path / "track.json", _seconds_before_bundle(5))
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+
+    smaller = _compare_oom_issue(tmp_path, window_ns=10_000_000_000)
+    shorter = _compare_oom_issue(tmp_path, window_ns=2_000_000_000)
+
+    assert (smaller.selection.event_count, smaller.baseline.event_count) == (5, 0)
+    assert any(
+        "a --window-ns shorter than the events before the dump" in warning
+        for warning in smaller.warnings
+    )
+    assert (shorter.selection.event_count, shorter.baseline.event_count) == (3, 2)
+
+
+def test_compare_oom_issue_blames_the_span_only_when_it_took_every_event(
+    tmp_path: Path,
+) -> None:
+    # The bundle's span takes every event of its session, but the issue also
+    # has an OOM error event in another session whose only other event is
+    # hours away. The span did not take that event's neighbors; it has none.
+    records = _seconds_before_bundle(60)
+    records += [
+        _event_record(
+            session_id="session-b",
+            timestamp_ns=_BUNDLE_CREATED_NS - 5_000 * 1_000_000_000,
+            event_type="error",
+            context="OOM detected (message_pattern:out of memory)",
+            metadata={"backend": "cuda", "oom_reason": "message_pattern:out of memory"},
+        ),
+        _event_record(
+            session_id="session-b",
+            timestamp_ns=_BUNDLE_CREATED_NS - 9_000 * 1_000_000_000,
+        ),
+    ]
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+
+    result = _compare_oom_issue(tmp_path)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (61, 0)
+    assert (
+        "baseline has no events (no other event of the issue's sessions lies "
+        "within window_ns=60000000000 of its events); nothing to compare"
+    ) in result.warnings
+    assert not any("span" in warning for warning in result.warnings)
 
 
 def test_compare_fingerprint_scope_honors_job_id(tmp_path: Path) -> None:

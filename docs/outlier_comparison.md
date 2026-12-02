@@ -63,8 +63,9 @@ warning: `N of M issue hits matched no telemetry event`.
 
 `--window-ns` sets both the span before a bundle and the baseline's reach.
 When a session's only events lie in that span, they are all selected and
-the baseline is empty; the warning says so, and a smaller `--window-ns`
-shortens the span and leaves the earlier events as the baseline.
+the baseline is empty; the warning says so. A `--window-ns` shorter than
+the events before the dump shortens the span and leaves the earlier events
+as the baseline; one that still covers them all selects them all again.
 
 In Python, the same comparison is `QueryStore.compare`:
 

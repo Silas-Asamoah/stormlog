@@ -562,16 +562,18 @@ def fingerprint_empty_reasons(
     """
     if not split.selection or split.baseline:
         return {}
-    if split.spanned_hits:
-        # The same window sets the span before an OOM bundle and the reach
-        # around it, so when the session's events all lie in that span they
-        # are all selected and nothing is left to compare against.
+    if split.spanned_hits == split.hit_count - split.unmatched_hits:
+        # Every matched hit was matched by its span. The same window sets
+        # the span before an OOM bundle and the reach around it, so when the
+        # session's events all lie in that span they are all selected and
+        # nothing is left to compare against. When a hit also selected
+        # events exactly, those may have no neighbors for another reason.
         return {
             "baseline": (
-                f"every event within window_ns={window_ns} of the issue lies "
-                "in the span before its OOM bundle and was selected; a "
-                "smaller --window-ns shortens the span and leaves the "
-                "earlier events as the baseline"
+                "the span before an OOM bundle took every event near it "
+                f"(window_ns={window_ns}); a --window-ns shorter than the "
+                "events before the dump leaves the earlier ones as the "
+                "baseline"
             )
         }
     return {
