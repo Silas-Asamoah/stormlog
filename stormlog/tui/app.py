@@ -278,6 +278,26 @@ def _compare_rank_with_rest(
     )
 
 
+def _comparison_log_lines(rank: int, result: ComparisonResult) -> list[str]:
+    summary = (
+        f"Rank {rank}: {result.selection.event_count} events vs "
+        f"{result.baseline.event_count} from ranks "
+        f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+    )
+    if result.fields:
+        top = result.fields[0]
+        summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
+    placement = [
+        f"{side} ran on: {describe_placement(group)}"
+        for side, group in (
+            ("Selection", result.selection),
+            ("Baseline", result.baseline),
+        )
+        if group.event_count
+    ]
+    return [summary, *placement, *result.warnings]
+
+
 def _build_diagnostics_markdown() -> str:
     return tui_builders.build_diagnostics_markdown()
 
@@ -1638,24 +1658,8 @@ class GPUMemoryProfilerTUI(App):
             empty_message="Comparison ran; no fields to rank.",
             notes=list(result.warnings),
         )
-        summary = (
-            f"Rank {rank}: {result.selection.event_count} events vs "
-            f"{result.baseline.event_count} from ranks "
-            f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
-        )
-        if result.fields:
-            top = result.fields[0]
-            summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
-        placement = [
-            f"{side} ran on: {describe_placement(group)}"
-            for side, group in (
-                ("Selection", result.selection),
-                ("Baseline", result.baseline),
-            )
-            if group.event_count
-        ]
         self.log_diagnostics_message(
-            "Compare", "\n".join([summary, *placement, *result.warnings])
+            "Compare", "\n".join(_comparison_log_lines(rank, result))
         )
 
     async def refresh_diagnostics(self) -> None:
