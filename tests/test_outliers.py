@@ -22,6 +22,7 @@ from stormlog.outliers import (
     describe_events,
     describe_placement,
     empty_side_reasons,
+    fingerprint_empty_reasons,
     issue_defining_fields,
     ks_statistic,
     split_events,
@@ -956,6 +957,19 @@ def test_split_fingerprint_events_span_ignores_event_order() -> None:
     assert sorted(event.timestamp_ns for event in split.selection) == [30, 40, 50, 60]
     assert {event.session_id for event in split.selection} == {"session-a"}
     assert sorted(event.timestamp_ns for event in split.baseline) == [20, 70]
+
+
+def test_fingerprint_empty_reasons_say_nothing_when_no_hit_matched() -> None:
+    # With no event selected, the unmatched-hit warning explains the empty
+    # comparison; a reason for the empty baseline would blame the wrong side.
+    events = [_event(timestamp_ns=ts) for ts in range(0, 100, 10)]
+    hits = [
+        IssueHit("session-a", 500, span=(400, 501)),
+        IssueHit("session-a", 5),
+    ]
+    split = split_fingerprint_events(events, hits, window_ns=10)
+    assert (split.selection, split.baseline, split.unmatched_hits) == ([], [], 2)
+    assert fingerprint_empty_reasons(split, 10) == {}
 
 
 def test_describe_difference_formats_each_kind() -> None:
