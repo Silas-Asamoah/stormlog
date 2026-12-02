@@ -22,7 +22,7 @@ of ``high`` or ``low`` with reasons.
 from __future__ import annotations
 
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -393,51 +393,212 @@ def _side(filters: ComparisonFilter, event: TelemetryEvent) -> bool | None:
     return False
 
 
+@dataclass(frozen=True)
+class IssueHit:
+    """Where one piece of issue evidence lies in the telemetry.
+
+    A hit names the events it stands for in one of two ways. Exact events
+    are ``(rank, timestamp_ns)`` pairs within ``session_id``: ``event_keys``
+    when the evidence lists the events it covers itself (an OOM
+    flight-recorder bundle keeps the events it captured), otherwise the
+    hit's own ``rank`` and ``timestamp_ns`` unless ``span`` is set. A
+    ``None`` rank matches any rank. When no exact event is in the telemetry
+    and ``span`` is set, the hit stands for the session's events (of
+    ``rank``, when known) in ``[span[0], span[1])`` instead.
+    """
+
+    session_id: str | None
+    timestamp_ns: int | None
+    rank: int | None = None
+    event_keys: frozenset[tuple[int | None, int]] = frozenset()
+    span: tuple[int, int] | None = None
+
+    def exact_keys(self) -> frozenset[tuple[int | None, int]]:
+        """Return the ``(rank, timestamp_ns)`` of the events the hit names."""
+        if self.event_keys:
+            return self.event_keys
+        if self.timestamp_ns is None or self.span is not None:
+            return frozenset()
+        return frozenset({(self.rank, self.timestamp_ns)})
+
+    def covers_in_span(self, event: TelemetryEvent) -> bool:
+        """Return whether ``event`` falls in the hit's fallback span."""
+        if self.span is None or event.session_id != self.session_id:
+            return False
+        if self.rank is not None and event.rank != self.rank:
+            return False
+        return self.span[0] <= event.timestamp_ns < self.span[1]
+
+
+@dataclass(frozen=True)
+class FingerprintSplit:
+    """One issue's events, their neighbors, and how many hits found none."""
+
+    selection: list[TelemetryEvent]
+    baseline: list[TelemetryEvent]
+    hit_count: int
+    unmatched_hits: int
+
+
 def split_fingerprint_events(
     events: Sequence[TelemetryEvent],
-    hits: Iterable[tuple[str | None, int | None, int | None]],
+    hits: Iterable[IssueHit],
     *,
     window_ns: int = DEFAULT_NEIGHBOR_WINDOW_NS,
-) -> tuple[list[TelemetryEvent], list[TelemetryEvent]]:
+) -> FingerprintSplit:
     """Split events into one issue's hits and their neighboring events.
 
     Args:
         events: Candidate events, already loaded.
-        hits: ``(session_id, rank, timestamp_ns)`` for each piece of issue
-            evidence. Hits without a session or timestamp cannot be matched to
-            telemetry and are ignored; a ``None`` rank matches any rank.
-        window_ns: How far before and after each hit a neighbor may be.
+        hits: Where each piece of issue evidence lies. Hits without a session
+            or timestamp cannot be matched to telemetry and count as
+            unmatched.
+        window_ns: How far before the first and after the last event a hit
+            selected a neighbor may be.
 
     Returns:
-        The events that are issue hits, and the other events of the same
-        session that lie within ``window_ns`` of a hit.
+        The events the hits stand for, the other events of the same sessions
+        within ``window_ns`` of a hit, and the number of hits that matched no
+        event.
     """
-    hit_keys: set[tuple[str, int | None, int]] = set()
-    hit_times: dict[str, list[int]] = defaultdict(list)
-    for session_id, rank, timestamp_ns in hits:
-        if session_id is None or timestamp_ns is None:
-            continue
-        hit_keys.add((session_id, rank, timestamp_ns))
-        hit_times[session_id].append(timestamp_ns)
-    for times in hit_times.values():
-        times.sort()
+    all_hits = list(hits)
+    located = _located_hits(all_hits)
+    sessions = {hit.session_id for hit in located}
+    candidates = [event for event in events if event.session_id in sessions]
+    matched = _match_exact_hits(candidates, located)
+    _match_span_hits(candidates, located, matched)
+    selected = {index for indices in matched.values() for index in indices}
+    reach = _hit_reach(candidates, located, matched, window_ns)
     selection: list[TelemetryEvent] = []
     baseline: list[TelemetryEvent] = []
-    for event in events:
-        session_times = hit_times.get(event.session_id)
-        if not session_times:
-            continue
-        key = (event.session_id, event.rank, event.timestamp_ns)
-        if key in hit_keys or (event.session_id, None, event.timestamp_ns) in hit_keys:
+    for index, event in enumerate(candidates):
+        if index in selected:
             selection.append(event)
-        elif _near_any(session_times, event.timestamp_ns, window_ns):
+        elif _within_reach(reach, event):
             baseline.append(event)
-    return selection, baseline
+    return FingerprintSplit(
+        selection=selection,
+        baseline=baseline,
+        hit_count=len(all_hits),
+        unmatched_hits=len(all_hits) - len(matched),
+    )
 
 
-def _near_any(sorted_times: Sequence[int], timestamp_ns: int, window_ns: int) -> bool:
-    index = bisect_left(sorted_times, timestamp_ns - window_ns)
-    return index < len(sorted_times) and sorted_times[index] <= timestamp_ns + window_ns
+def _located_hits(hits: Sequence[IssueHit]) -> list[IssueHit]:
+    """Return the hits that carry both a session and a timestamp."""
+    return [
+        hit
+        for hit in hits
+        if hit.session_id is not None and hit.timestamp_ns is not None
+    ]
+
+
+def _match_exact_hits(
+    candidates: Sequence[TelemetryEvent], hits: Sequence[IssueHit]
+) -> dict[int, list[int]]:
+    """Return, per hit that names an event exactly, the indices it selects."""
+    hits_by_key: dict[tuple[str | None, int | None, int], list[int]] = defaultdict(list)
+    for hit_index, hit in enumerate(hits):
+        for rank, timestamp_ns in hit.exact_keys():
+            hits_by_key[(hit.session_id, rank, timestamp_ns)].append(hit_index)
+    matched: dict[int, list[int]] = defaultdict(list)
+    for index, event in enumerate(candidates):
+        found = hits_by_key.get(
+            (event.session_id, event.rank, event.timestamp_ns), []
+        ) + hits_by_key.get((event.session_id, None, event.timestamp_ns), [])
+        for hit_index in found:
+            matched[hit_index].append(index)
+    return dict(matched)
+
+
+def _match_span_hits(
+    candidates: Sequence[TelemetryEvent],
+    hits: Sequence[IssueHit],
+    matched: dict[int, list[int]],
+) -> None:
+    """Add the span events of each hit no exact event matched to ``matched``."""
+    timelines: dict[str | None, _Timeline] | None = None
+    for hit_index, hit in enumerate(hits):
+        if hit_index in matched or hit.span is None:
+            continue
+        if timelines is None:
+            timelines = _session_timelines(candidates)
+        times, indices = timelines.get(hit.session_id, ([], []))
+        # Bisect to the span with its end included; covers_in_span decides
+        # the bounds and the rank.
+        first = bisect_left(times, hit.span[0])
+        last = bisect_right(times, hit.span[1])
+        covered = [
+            index
+            for index in indices[first:last]
+            if hit.covers_in_span(candidates[index])
+        ]
+        if covered:
+            matched[hit_index] = covered
+
+
+_Timeline = tuple[list[int], list[int]]
+
+
+def _session_timelines(
+    candidates: Sequence[TelemetryEvent],
+) -> dict[str | None, _Timeline]:
+    """Return, per session, its event timestamps in order and their indices."""
+    by_session: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
+    for index, event in enumerate(candidates):
+        by_session[event.session_id].append((event.timestamp_ns, index))
+    timelines: dict[str | None, _Timeline] = {}
+    for session_id, entries in by_session.items():
+        entries.sort()
+        timelines[session_id] = (
+            [timestamp for timestamp, _index in entries],
+            [index for _timestamp, index in entries],
+        )
+    return timelines
+
+
+_Reach = tuple[list[int], list[int]]
+
+
+def _hit_reach(
+    candidates: Sequence[TelemetryEvent],
+    hits: Sequence[IssueHit],
+    matched: Mapping[int, list[int]],
+    window_ns: int,
+) -> dict[str | None, _Reach]:
+    """Return, per session, the merged time ranges a neighbor may lie in.
+
+    A hit reaches ``window_ns`` before the first and after the last event it
+    selected, so evidence that names events missing from the telemetry, or a
+    span with no events near its ends, does not widen the baseline. Each
+    session maps to the sorted starts and the matching ends of
+    non-overlapping, inclusive ranges.
+    """
+    ranges: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
+    for hit_index, indices in matched.items():
+        times = [candidates[index].timestamp_ns for index in indices]
+        ranges[hits[hit_index].session_id].append(
+            (min(times) - window_ns, max(times) + window_ns)
+        )
+    return {session: _merge_ranges(spans) for session, spans in ranges.items()}
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> _Reach:
+    starts: list[int] = []
+    ends: list[int] = []
+    for start, end in sorted(ranges):
+        if ends and start <= ends[-1]:
+            ends[-1] = max(ends[-1], end)
+        else:
+            starts.append(start)
+            ends.append(end)
+    return starts, ends
+
+
+def _within_reach(reach: Mapping[str | None, _Reach], event: TelemetryEvent) -> bool:
+    starts, ends = reach.get(event.session_id, ([], []))
+    index = bisect_right(starts, event.timestamp_ns) - 1
+    return index >= 0 and event.timestamp_ns <= ends[index]
 
 
 def describe_difference(row: FieldComparison) -> str:
@@ -799,6 +960,8 @@ __all__ = [
     "Confidence",
     "FieldComparison",
     "FieldKind",
+    "FingerprintSplit",
+    "IssueHit",
     "SkippedField",
     "ValueShare",
     "compare_events",

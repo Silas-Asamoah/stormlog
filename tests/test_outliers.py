@@ -13,6 +13,7 @@ from stormlog.outliers import (
     MISSING_VALUE,
     ComparisonFilter,
     FieldComparison,
+    IssueHit,
     compare_events,
     describe_difference,
     describe_events,
@@ -326,13 +327,134 @@ def test_split_events_rejects_fingerprint_scope() -> None:
 def test_split_fingerprint_events_matches_hits_and_neighbors() -> None:
     events = [_event(timestamp_ns=ts, rank=ts % 2) for ts in (0, 9, 10, 11, 21, 30)]
     events.append(_event(timestamp_ns=10, session_id="session-b"))
-    selection, baseline = split_fingerprint_events(
+    split = split_fingerprint_events(
         events,
-        [("session-a", None, 10), ("session-a", 1, 21), (None, 0, 10), ("x", 0, None)],
+        [
+            IssueHit("session-a", 10),
+            IssueHit("session-a", 21, rank=1),
+            IssueHit(None, 10, rank=0),
+            IssueHit("x", None, rank=0),
+        ],
         window_ns=1,
     )
-    assert [event.timestamp_ns for event in selection] == [10, 21]
-    assert [event.timestamp_ns for event in baseline] == [9, 11]
+    assert [event.timestamp_ns for event in split.selection] == [10, 21]
+    assert [event.timestamp_ns for event in split.baseline] == [9, 11]
+    assert (split.hit_count, split.unmatched_hits) == (4, 2)
+
+
+def test_split_fingerprint_events_prefers_listed_events_over_span() -> None:
+    events = [_event(timestamp_ns=ts) for ts in range(0, 100, 10)]
+    listed = IssueHit(
+        "session-a", 95, event_keys=frozenset({(0, 70), (0, 80)}), span=(50, 96)
+    )
+    split = split_fingerprint_events(events, [listed], window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [70, 80]
+    assert [event.timestamp_ns for event in split.baseline] == [60, 90]
+    assert split.unmatched_hits == 0
+
+
+def test_split_fingerprint_events_falls_back_to_span() -> None:
+    events = [_event(timestamp_ns=ts, rank=ts % 20 // 10) for ts in range(0, 100, 10)]
+    spans = [
+        IssueHit("session-a", 95, event_keys=frozenset({(0, 999)}), span=(50, 96)),
+        IssueHit("session-a", 35, rank=1, span=(30, 36)),
+        IssueHit("session-a", 500, span=(400, 501)),
+    ]
+    split = split_fingerprint_events(events, spans, window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [30, 50, 60, 70, 80, 90]
+    assert [event.timestamp_ns for event in split.baseline] == [20, 40]
+    assert (split.hit_count, split.unmatched_hits) == (3, 1)
+
+
+def test_split_fingerprint_events_finds_span_events_in_the_hit_session() -> None:
+    # The events of session-b come first, so a span searched in whichever
+    # session is listed first would find none of session-a's events.
+    events = [_event(timestamp_ns=ts, session_id="session-b") for ts in (5, 15)]
+    events += [_event(timestamp_ns=ts) for ts in range(0, 100, 10)]
+    hits = [
+        IssueHit("session-b", 5),
+        IssueHit("session-a", 80, span=(50, 80)),
+    ]
+    split = split_fingerprint_events(events, hits, window_ns=10)
+    assert [(event.session_id, event.timestamp_ns) for event in split.selection] == [
+        ("session-b", 5),
+        ("session-a", 50),
+        ("session-a", 60),
+        ("session-a", 70),
+    ]
+    assert [(event.session_id, event.timestamp_ns) for event in split.baseline] == [
+        ("session-b", 15),
+        ("session-a", 40),
+        ("session-a", 80),
+    ]
+    assert split.unmatched_hits == 0
+
+
+def test_split_fingerprint_events_reach_runs_from_the_selected_events() -> None:
+    # The baseline reaches window_ns around the events a hit selected, not
+    # around listed events the telemetry lacks or the ends of an empty span.
+    events = [_event(timestamp_ns=ts) for ts in range(0, 110, 10)]
+    events.append(_event(timestamp_ns=255))
+    listed = IssueHit(
+        "session-a", 60, event_keys=frozenset({(0, 50), (0, 60), (0, 250)})
+    )
+    split = split_fingerprint_events(events, [listed], window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [50, 60]
+    assert [event.timestamp_ns for event in split.baseline] == [40, 70]
+    spanned = IssueHit("session-a", 250, span=(75, 250))
+    split = split_fingerprint_events(events, [spanned], window_ns=10)
+    assert [event.timestamp_ns for event in split.selection] == [80, 90, 100]
+    assert [event.timestamp_ns for event in split.baseline] == [70]
+
+
+def test_split_fingerprint_events_span_keeps_to_the_hit_rank() -> None:
+    events = [_event(timestamp_ns=ts, rank=rank) for ts in (40, 50) for rank in (0, 1)]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 55, rank=1, span=(40, 51))], window_ns=1
+    )
+    assert [(event.rank, event.timestamp_ns) for event in split.selection] == [
+        (1, 40),
+        (1, 50),
+    ]
+    assert [(event.rank, event.timestamp_ns) for event in split.baseline] == [
+        (0, 40),
+        (0, 50),
+    ]
+
+
+def test_split_fingerprint_events_span_end_is_exclusive() -> None:
+    events = [_event(timestamp_ns=ts) for ts in (39, 40, 49, 50)]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 49, span=(40, 50))], window_ns=1
+    )
+    assert [event.timestamp_ns for event in split.selection] == [40, 49]
+    assert [event.timestamp_ns for event in split.baseline] == [39, 50]
+
+
+def test_issue_hit_span_covers_its_session_rank_and_half_open_range() -> None:
+    hit = IssueHit("session-a", 49, rank=1, span=(40, 50))
+    assert hit.covers_in_span(_event(timestamp_ns=40, rank=1))
+    assert hit.covers_in_span(_event(timestamp_ns=49, rank=1))
+    assert not hit.covers_in_span(_event(timestamp_ns=50, rank=1))
+    assert not hit.covers_in_span(_event(timestamp_ns=45, rank=0))
+    assert not hit.covers_in_span(
+        _event(timestamp_ns=45, rank=1, session_id="session-b")
+    )
+    assert not IssueHit("session-a", 49).covers_in_span(_event(timestamp_ns=45))
+
+
+def test_split_fingerprint_events_span_ignores_event_order() -> None:
+    # Span matching searches each session's events by time, so events loaded
+    # out of order, or interleaved with another session, must not matter.
+    times = [90, 10, 60, 30, 80, 0, 50, 20, 70, 40]
+    events = [_event(timestamp_ns=ts) for ts in times]
+    events += [_event(timestamp_ns=ts, session_id="session-b") for ts in times]
+    split = split_fingerprint_events(
+        events, [IssueHit("session-a", 95, span=(30, 70))], window_ns=10
+    )
+    assert sorted(event.timestamp_ns for event in split.selection) == [30, 40, 50, 60]
+    assert {event.session_id for event in split.selection} == {"session-a"}
+    assert sorted(event.timestamp_ns for event in split.baseline) == [20, 70]
 
 
 def test_describe_difference_formats_each_kind() -> None:
