@@ -426,3 +426,173 @@ def test_stormlog_dispatcher_routes_query(
 
     assert excinfo.value.code == 0
     assert json.loads(capsys.readouterr().out)[0]["session_id"] == "session-cli"
+
+
+def _write_rank_split(path: Path, *, per_rank: int = 40) -> None:
+    records = [_event_record(timestamp_ns=index) for index in range(per_rank)]
+    for index in range(per_rank):
+        record = _event_record(timestamp_ns=1_000 + index, rank=1)
+        record["allocator_reserved_bytes"] = 900
+        record["metadata"] = {"backend": "cuda", "collector_health_status": "degraded"}
+        records.append(record)
+    _write_json_events(path, records)
+
+
+def test_query_compare_rank_json_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path)
+
+    assert query_main(["compare", "rank", str(path), "--rank", "1", "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["format"] == "stormlog.outlier_comparison"
+    assert payload["scope"] == "rank"
+    assert payload["selection"]["ranks"] == [1]
+    assert payload["baseline"]["event_count"] == 40
+    fields = {row["field"]: row for row in payload["fields"]}
+    assert fields["collector_health_status"]["score"] == pytest.approx(1.0)
+    assert fields["allocator_reserved_bytes"]["selection_median"] == 900.0
+
+
+def test_query_compare_table_lists_fields_and_warns_on_stderr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=5)
+
+    assert (
+        query_main(
+            [
+                "compare",
+                "rank",
+                str(path),
+                "--rank",
+                "1",
+                "--field",
+                "allocator_reserved_bytes",
+                "--field",
+                "collector_health_status",
+            ]
+        )
+        == 0
+    )
+
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert lines[0] == "Selection: 5 events; baseline: 5 events"
+    assert lines[1].startswith("Selection ran on: host ")
+    assert "; rank 1; " in lines[1]
+    assert lines[2].startswith("Baseline ran on: host ")
+    assert "; rank 0; " in lines[2]
+    assert lines[3] == (
+        "Not compared (defines the selection): "
+        "host, device_id, rank, local_rank, world_size"
+    )
+    assert lines[4].split()[:4] == ["Field", "Kind", "Score", "Confidence"]
+    assert "allocator_reserved_bytes" in lines[6]
+    assert "median 900.00 B vs 150.00 B" in captured.out
+    assert "degraded: 100% vs 0%" in captured.out
+    assert "small_selection, small_baseline" in captured.out
+    assert "Warning: selection has 5 events" in captured.err
+
+
+def test_query_compare_scope_without_required_flags_is_usage_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=1)
+
+    assert query_main(["compare", "window", str(path), "--session", "s"]) == 2
+
+    assert "window scope requires time_start_ns, time_end_ns" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["session", "--session", "s", "--rank", "1"],
+            "session scope does not use rank",
+        ),
+        (
+            [
+                "session",
+                "--session",
+                "s",
+                "--time-start-ns",
+                "10",
+                "--time-end-ns",
+                "20",
+            ],
+            "session scope does not use time_start_ns, time_end_ns",
+        ),
+        (
+            ["rank", "--rank", "1", "--window-ns", "5"],
+            "rank scope does not use window_ns",
+        ),
+        (
+            ["fingerprint", "--fingerprint-id", "x", "--session", "s"],
+            "fingerprint scope does not use session_id",
+        ),
+        (
+            ["rank", "--rank", "1", "--baseline-session", "b"],
+            "rank scope does not use baseline_session_ids",
+        ),
+    ],
+)
+def test_query_compare_rejects_flags_its_scope_ignores(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    message: str,
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=1)
+
+    assert query_main(["compare", argv[0], str(path), *argv[1:]]) == 2
+
+    assert message in capsys.readouterr().err
+
+
+def test_query_compare_json_echoes_only_applied_criteria(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path)
+
+    argv = ["compare", "rank", str(path), "--rank", "7", "--json"]
+    assert query_main(argv) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["criteria"] == {
+        "scope": "rank",
+        "rank": 7,
+        "max_values": 50,
+        "min_events": 30,
+    }
+    assert (
+        "selection has no events (no events have rank 7); nothing to compare"
+        in payload["warnings"]
+    )
+
+
+def test_query_compare_rejects_csv_and_unknown_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=1)
+
+    for extra in (["--csv"], ["--field", "pid"]):
+        with pytest.raises(SystemExit) as excinfo:
+            query_main(["compare", "rank", str(path), "--rank", "1", *extra])
+        assert excinfo.value.code == 2
+    assert "invalid choice: 'pid'" in capsys.readouterr().err

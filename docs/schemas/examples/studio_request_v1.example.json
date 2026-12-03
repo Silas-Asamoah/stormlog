@@ -1,0 +1,199 @@
+{
+  "format": "stormlog.studio.request",
+  "schema_version": 1,
+  "artifact": {
+    "path": "runs/tokens_mixed.jsonl",
+    "index_id": "0123456789abcdef0123456789abcdef",
+    "generation": 3,
+    "status": "ready",
+    "size": 113467,
+    "bytes_read": 113467,
+    "sha256": "877f73b2321282360b792966250abb83edd4416fb1bb40141bd02edb6dc4f2f9",
+    "growing": false,
+    "session_id": "d23f0824-128b-4f33-8c5c-7fd0a6a3a450",
+    "session_status": "completed",
+    "terminal": true,
+    "origin_ns": "1790000000000000000",
+    "gaps_resident": true,
+    "error_messages_resident": true,
+    "limits_hit": [],
+    "cut": null
+  },
+  "selection": {
+    "filter": {
+      "phase": "measured",
+      "cases": [
+        "c8_in128_out64"
+      ],
+      "statuses": [],
+      "stream": null,
+      "token_sources": [],
+      "text": null,
+      "window": null,
+      "completed_by_ns": null,
+      "latency": null
+    },
+    "params": "case=c8_in128_out64&phase=measured",
+    "fingerprint": "sha256:cfb96db314262a6265906d892925bbbb03e5156bafb09ad3484000739c3f8558",
+    "size": 60,
+    "pooled_cases": 1,
+    "whole_case": "c8_in128_out64",
+    "cohort": {
+      "valid": true,
+      "issues": [],
+      "reason": null
+    },
+    "rate": {
+      "eligible": true,
+      "rule": "case",
+      "reason": null,
+      "interval": {
+        "kind": "measured_span",
+        "started_at_ns": "1790000000005000000",
+        "ended_at_ns": "1790000001765441000",
+        "seconds": 1.760441,
+        "numerator_cohort": "all_measured"
+      }
+    },
+    "searched_fields": []
+  },
+  "in_selection": true,
+  "row": {
+    "session_id": "d23f0824-128b-4f33-8c5c-7fd0a6a3a450",
+    "request_id": "c8_in128_out64_measured_0_0",
+    "line": 6,
+    "record_id": "infer.request/c8_in128_out64_measured_0_0",
+    "line_sha256": "8166855cb5b0816f78535ea4239a42b0734c77c1d00c8986137aab8b7e804552",
+    "case_id": "c8_in128_out64",
+    "phase": "measured",
+    "status": "ok",
+    "http_status": 200,
+    "error_type": null,
+    "started_at_ns": "1790000000005000000",
+    "ended_at_ns": "1790000000191897000",
+    "start_ms": 5.0,
+    "end_ms": 191.897,
+    "client": {
+      "client.ttft": {
+        "value_ms": 72.303,
+        "reason": null,
+        "not_applicable": false
+      },
+      "client.ttft_from_intended": {
+        "value_ms": 72.333,
+        "reason": null,
+        "not_applicable": false
+      },
+      "client.e2e": {
+        "value_ms": 186.897,
+        "reason": null,
+        "not_applicable": false
+      },
+      "client.e2e_from_intended": {
+        "value_ms": 186.927,
+        "reason": null,
+        "not_applicable": false
+      },
+      "client.tpot": {
+        "value_ms": 7.6396,
+        "reason": null,
+        "not_applicable": false
+      }
+    },
+    "first_chunk_latency_ms": 65.073,
+    "prompt_tokens": 128,
+    "prompt_token_source": "server_usage",
+    "prompt_token_exact": true,
+    "output_tokens": 16,
+    "output_token_source": "server_usage",
+    "output_token_exact": true,
+    "stream": true,
+    "gap_count": 15,
+    "chunk_count": 16,
+    "finish_reason": "length"
+  },
+  "record": {
+    "arrival_mode": "closed",
+    "case_id": "c8_in128_out64",
+    "concurrency": 8,
+    "dispatch_lag_ms": 0.03,
+    "e2e_latency_ms": 186.897,
+    "ended_at_ns": "1790000000191897000",
+    "endpoint": "http://127.0.0.1:9/v1/chat/completions",
+    "engine": "generic",
+    "error_type": null,
+    "event_type": "infer.request",
+    "finish_reason": "length",
+    "first_chunk_latency_ms": 65.073,
+    "held_for_slot": false,
+    "http_status": 200,
+    "in_flight_at_dispatch": 1,
+    "intended_at_ns": "1790000000004970000",
+    "max_in_flight": null,
+    "model": "fake-model",
+    "output_token_exact": true,
+    "output_token_source": "server_usage",
+    "output_tokens": 16,
+    "phase": "measured",
+    "prefix_group": null,
+    "prompt_digest": "fc460fa874be8e41",
+    "prompt_id": "repeat",
+    "prompt_mode": "repeat",
+    "prompt_token_exact": true,
+    "prompt_token_source": "server_usage",
+    "prompt_tokens": 128,
+    "request_id": "c8_in128_out64_measured_0_0",
+    "request_index": 0,
+    "response_id": null,
+    "schema_version": 1,
+    "session_id": "d23f0824-128b-4f33-8c5c-7fd0a6a3a450",
+    "shared_prefix_tokens": null,
+    "span_id": null,
+    "started_at_ns": "1790000000005000000",
+    "status": "ok",
+    "stream": true,
+    "system_fingerprint": null,
+    "target_input_tokens": 128,
+    "target_output_tokens": 64,
+    "task": "chat",
+    "timestamp_ns": "1790000000005000000",
+    "total_tokens": 144,
+    "trace_id": null,
+    "ttft_ms": 72.303,
+    "x_request_id": "stormlog-6513270e-269e-4d37-b2a7-4de452e6b438-c8_in128_out64_measured_0_0",
+    "error_message": null
+  },
+  "non_finite_fields": [],
+  "record_omitted": [
+    "chunk_interarrival_ms"
+  ],
+  "elapsed_ms": null,
+  "gaps": {
+    "p50": 7.829,
+    "p95": 14.666799999999997,
+    "max": 16.883,
+    "n": 15,
+    "gap_count": 15,
+    "first": [
+      7.829,
+      4.715,
+      13.717,
+      3.304,
+      11.646,
+      8.582,
+      3.044,
+      11.134,
+      2.675,
+      9.806,
+      3.257,
+      3.633,
+      9.641,
+      16.883,
+      4.228
+    ]
+  },
+  "links": {
+    "dispatch": null,
+    "first_content": null
+  }
+}

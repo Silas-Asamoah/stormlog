@@ -1,0 +1,1363 @@
+{
+  "format": "stormlog.studio.cases",
+  "schema_version": 1,
+  "artifact": {
+    "path": "runs/tokens_mixed.jsonl",
+    "index_id": "0123456789abcdef0123456789abcdef",
+    "generation": 3,
+    "status": "ready",
+    "size": 113467,
+    "bytes_read": 113467,
+    "sha256": "877f73b2321282360b792966250abb83edd4416fb1bb40141bd02edb6dc4f2f9",
+    "growing": false,
+    "session_id": "d23f0824-128b-4f33-8c5c-7fd0a6a3a450",
+    "session_status": "completed",
+    "terminal": true,
+    "origin_ns": "1790000000000000000",
+    "gaps_resident": true,
+    "error_messages_resident": true,
+    "limits_hit": [],
+    "cut": null
+  },
+  "comparison_scope": "full_measured_case",
+  "cases": [
+    {
+      "case_id": "c8_in128_out64",
+      "planned": true,
+      "observed": true,
+      "summary": {
+        "selection": {
+          "filter": {
+            "phase": "measured",
+            "cases": [
+              "c8_in128_out64"
+            ],
+            "statuses": [],
+            "stream": null,
+            "token_sources": [],
+            "text": null,
+            "window": null,
+            "completed_by_ns": null,
+            "latency": null
+          },
+          "params": "case=c8_in128_out64&phase=measured",
+          "fingerprint": "sha256:cfb96db314262a6265906d892925bbbb03e5156bafb09ad3484000739c3f8558",
+          "size": 60,
+          "pooled_cases": 1,
+          "whole_case": "c8_in128_out64",
+          "cohort": {
+            "valid": true,
+            "issues": [],
+            "reason": null
+          },
+          "rate": {
+            "eligible": true,
+            "rule": "case",
+            "reason": null,
+            "interval": {
+              "kind": "measured_span",
+              "started_at_ns": "1790000000005000000",
+              "ended_at_ns": "1790000001765441000",
+              "seconds": 1.760441,
+              "numerator_cohort": "all_measured"
+            }
+          },
+          "searched_fields": []
+        },
+        "counts": {
+          "offered": 60,
+          "scheduled": null,
+          "dropped": 0,
+          "sent": 60,
+          "unreachable": 0,
+          "delivery_unknown": 0,
+          "rejected": 0,
+          "accepted": 60,
+          "successful": 54,
+          "failed": 6,
+          "timed_out": 0,
+          "cancelled": 0,
+          "censored": 0,
+          "other": {},
+          "server_admitted": null,
+          "server_evidence_coverage": null,
+          "cohort_valid": true,
+          "issues": [],
+          "server_evidence": "not_indexed"
+        },
+        "failure": {
+          "share": 0.1,
+          "numerator": 6,
+          "denominator": 60,
+          "reason": null
+        },
+        "latency": {
+          "rule": {
+            "confidence": 0.95,
+            "margin": 5,
+            "tails": "symmetric",
+            "assumptions": "requests are independent and identically distributed, with continuous latencies; the dependence queueing creates between requests is not covered, and sufficiency is no precision in milliseconds"
+          },
+          "metrics": {
+            "client.ttft": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": 57.6075,
+                  "n": 54,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 20,
+                    "upper_rank": 35,
+                    "lower_ms": 45.591,
+                    "upper_ms": 62.895,
+                    "width_ms": 17.304000000000002,
+                    "coverage": 0.9597764359042833
+                  }
+                },
+                "p90": {
+                  "value_ms": 82.7431,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": 88.96439999999998,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": 96.33418,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": 60.409666666666666,
+                  "n": 60,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 22,
+                    "upper_rank": 39,
+                    "lower_ms": 52.006,
+                    "upper_ms": 65.43,
+                    "width_ms": 13.424000000000007,
+                    "coverage": 0.9726598661319221
+                  }
+                },
+                "p90": {
+                  "value_ms": 97.444,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              }
+            },
+            "client.ttft_from_intended": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": 57.6375,
+                  "n": 54,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 20,
+                    "upper_rank": 35,
+                    "lower_ms": 45.621,
+                    "upper_ms": 62.925000000000004,
+                    "width_ms": 17.304000000000002,
+                    "coverage": 0.9597764359042833
+                  }
+                },
+                "p90": {
+                  "value_ms": 82.7731,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": 88.99439999999998,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": 96.36418,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": 60.43966666666667,
+                  "n": 60,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 22,
+                    "upper_rank": 39,
+                    "lower_ms": 52.036,
+                    "upper_ms": 65.46000000000001,
+                    "width_ms": 13.424000000000007,
+                    "coverage": 0.9726598661319221
+                  }
+                },
+                "p90": {
+                  "value_ms": 97.474,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              }
+            },
+            "client.e2e": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": 216.9195,
+                  "n": 54,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 20,
+                    "upper_rank": 35,
+                    "lower_ms": 204.635,
+                    "upper_ms": 235.894,
+                    "width_ms": 31.259000000000015,
+                    "coverage": 0.9597764359042833
+                  }
+                },
+                "p90": {
+                  "value_ms": 260.3193,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": 283.30994999999996,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": 294.21069,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": 224.85244444444444,
+                  "n": 60,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 22,
+                    "upper_rank": 39,
+                    "lower_ms": 210.224,
+                    "upper_ms": 240.924,
+                    "width_ms": 30.700000000000017,
+                    "coverage": 0.9726598661319221
+                  }
+                },
+                "p90": {
+                  "value_ms": 294.914,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              }
+            },
+            "client.e2e_from_intended": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": 216.9495,
+                  "n": 54,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 20,
+                    "upper_rank": 35,
+                    "lower_ms": 204.665,
+                    "upper_ms": 235.924,
+                    "width_ms": 31.259000000000015,
+                    "coverage": 0.9597764359042833
+                  }
+                },
+                "p90": {
+                  "value_ms": 260.34929999999997,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": 283.33994999999993,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": 294.24069,
+                  "n": 54,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": 224.88244444444445,
+                  "n": 60,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": {
+                    "lower_rank": 22,
+                    "upper_rank": 39,
+                    "lower_ms": 210.254,
+                    "upper_ms": 240.954,
+                    "width_ms": 30.700000000000017,
+                    "coverage": 0.9726598661319221
+                  }
+                },
+                "p90": {
+                  "value_ms": 294.944,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": true,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              }
+            },
+            "client.tpot": {
+              "boundary": "client",
+              "successful_missing": 36,
+              "successful": {
+                "p50": {
+                  "value_ms": 11.051766666666666,
+                  "n": 18,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": 12.887979999999999,
+                  "n": 18,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": 13.189259999999999,
+                  "n": 18,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": 13.880412,
+                  "n": 18,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": true,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "successful_values_missing",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "successful_values_missing",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "successful_values_missing",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 60,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "successful_values_missing",
+                  "interval": null
+                }
+              }
+            }
+          },
+          "unsuccessful": {
+            "error": {
+              "count": 6,
+              "elapsed_ms": {
+                "min": 3.0,
+                "p50": 5.5,
+                "max": 8.0
+              },
+              "elapsed_missing": 0
+            }
+          }
+        },
+        "streaming": {
+          "granularity": "chunk",
+          "responses": 54,
+          "content_chunks_per_response": {
+            "p50": 16.0,
+            "p95": 16.0,
+            "max": 16.0
+          },
+          "chunk_interarrival_ms": {
+            "p50": 11.193999999999999,
+            "p95": 19.05605,
+            "max": 19.996,
+            "n": 810
+          },
+          "mean_tokens_per_chunk": 1.0,
+          "note": "chunk-level timing: a streamed chunk can carry several tokens, so these are not inter-token latencies"
+        },
+        "tokens": {
+          "output": {
+            "eligible": 54,
+            "known": 36,
+            "exact": 18,
+            "by_source": {
+              "estimated": 18,
+              "server_usage": 18,
+              "unknown": 18
+            },
+            "known_sum": 576,
+            "partial": true
+          },
+          "prompt": {
+            "eligible": 54,
+            "known": 54,
+            "exact": 18,
+            "by_source": {
+              "estimated": 36,
+              "server_usage": 18
+            },
+            "known_sum": 6912,
+            "partial": false
+          }
+        },
+        "intervals": {
+          "rate": {
+            "kind": "measured_span",
+            "started_at_ns": "1790000000005000000",
+            "ended_at_ns": "1790000001765441000",
+            "seconds": 1.760441,
+            "numerator_cohort": "all_measured"
+          },
+          "scheduled_window": null,
+          "dispatch_window": {
+            "kind": "dispatch_window",
+            "started_at_ns": "1790000000005000000",
+            "ended_at_ns": "1790000001520926000",
+            "seconds": 1.515926,
+            "numerator_cohort": "all_measured"
+          },
+          "drain": {
+            "kind": "drain",
+            "started_at_ns": "1790000001520926000",
+            "ended_at_ns": "1790000001765441000",
+            "seconds": 0.244515,
+            "numerator_cohort": "all_measured"
+          },
+          "measured_span": {
+            "kind": "measured_span",
+            "started_at_ns": "1790000000005000000",
+            "ended_at_ns": "1790000001765441000",
+            "seconds": 1.760441,
+            "numerator_cohort": "all_measured"
+          },
+          "configured_rate_per_second": null,
+          "realized_offered_rate_per_second": null,
+          "rate_reason": null
+        },
+        "throughput": {
+          "interval_seconds": 1.760441,
+          "interval_kind": "measured_span",
+          "numerator_cohort": "all_measured",
+          "requests_per_second": 30.674132220278896,
+          "output_tokens_per_second": 327.1907436829749,
+          "total_tokens_per_second": 2944.716693146774
+        },
+        "client_memory": {
+          "observation_scope": "client_local",
+          "window": {
+            "started_at_ns": "1790000000005000000",
+            "ended_at_ns": "1790000001765441000"
+          },
+          "by_device": [
+            {
+              "sampler": "psutil",
+              "device_id": null,
+              "samples": 8,
+              "peak_device_used_bytes": null,
+              "peak_process_rss_bytes": 182359296
+            }
+          ]
+        },
+        "freshness": {
+          "generation": 3,
+          "last_record_ns": "1790000001468633000",
+          "terminal": true
+        }
+      }
+    },
+    {
+      "case_id": "c8_in64_out16_planned",
+      "planned": true,
+      "observed": false,
+      "summary": {
+        "selection": {
+          "filter": {
+            "phase": "measured",
+            "cases": [
+              "c8_in64_out16_planned"
+            ],
+            "statuses": [],
+            "stream": null,
+            "token_sources": [],
+            "text": null,
+            "window": null,
+            "completed_by_ns": null,
+            "latency": null
+          },
+          "params": "case=c8_in64_out16_planned&phase=measured",
+          "fingerprint": "sha256:7980e1ca59754415a4b76daa17069af00c7abc9112cb0438f51978b80deef834",
+          "size": 0,
+          "pooled_cases": 0,
+          "whole_case": null,
+          "cohort": {
+            "valid": null,
+            "issues": [],
+            "reason": "not_a_cohort"
+          },
+          "rate": {
+            "eligible": false,
+            "rule": null,
+            "reason": "empty_selection",
+            "interval": null
+          },
+          "searched_fields": []
+        },
+        "counts": {
+          "offered": 0,
+          "scheduled": null,
+          "dropped": 0,
+          "sent": 0,
+          "unreachable": 0,
+          "delivery_unknown": 0,
+          "rejected": 0,
+          "accepted": 0,
+          "successful": 0,
+          "failed": 0,
+          "timed_out": 0,
+          "cancelled": 0,
+          "censored": 0,
+          "other": {},
+          "server_admitted": null,
+          "server_evidence_coverage": null,
+          "cohort_valid": null,
+          "issues": [],
+          "server_evidence": "not_indexed"
+        },
+        "failure": {
+          "share": null,
+          "numerator": 0,
+          "denominator": 0,
+          "reason": "empty_selection"
+        },
+        "latency": {
+          "rule": {
+            "confidence": 0.95,
+            "margin": 5,
+            "tails": "symmetric",
+            "assumptions": "requests are independent and identically distributed, with continuous latencies; the dependence queueing creates between requests is not covered, and sufficiency is no precision in milliseconds"
+          },
+          "metrics": {
+            "client.ttft": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                }
+              }
+            },
+            "client.ttft_from_intended": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                }
+              }
+            },
+            "client.e2e": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                }
+              }
+            },
+            "client.e2e_from_intended": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                }
+              }
+            },
+            "client.tpot": {
+              "boundary": "client",
+              "successful_missing": 0,
+              "successful": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": null,
+                  "interval": null
+                }
+              },
+              "failure_penalized": {
+                "p50": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 20,
+                  "n_min_exists": 6,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p90": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 114,
+                  "n_min_exists": 29,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p95": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 230,
+                  "n_min_exists": 59,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                },
+                "p99": {
+                  "value_ms": null,
+                  "n": 0,
+                  "sufficient": false,
+                  "n_min": 1164,
+                  "n_min_exists": 299,
+                  "penalized": false,
+                  "observed_lower_bound_ms": null,
+                  "reason": "no_values",
+                  "interval": null
+                }
+              }
+            }
+          },
+          "unsuccessful": {}
+        },
+        "streaming": {
+          "granularity": "chunk",
+          "responses": 0,
+          "content_chunks_per_response": {
+            "p50": null,
+            "p95": null,
+            "max": null
+          },
+          "chunk_interarrival_ms": {
+            "p50": null,
+            "p95": null,
+            "max": null,
+            "n": 0
+          },
+          "mean_tokens_per_chunk": null,
+          "note": "chunk-level timing: a streamed chunk can carry several tokens, so these are not inter-token latencies"
+        },
+        "tokens": {
+          "output": {
+            "eligible": 0,
+            "known": 0,
+            "exact": 0,
+            "by_source": {},
+            "known_sum": 0,
+            "partial": false
+          },
+          "prompt": {
+            "eligible": 0,
+            "known": 0,
+            "exact": 0,
+            "by_source": {},
+            "known_sum": 0,
+            "partial": false
+          }
+        },
+        "intervals": null,
+        "throughput": null,
+        "client_memory": {
+          "observation_scope": "client_local",
+          "window": null,
+          "by_device": []
+        },
+        "freshness": {
+          "generation": 3,
+          "last_record_ns": "1790000001468633000",
+          "terminal": true
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "filter": {
+    "phase": "measured",
+    "cases": [
+      "c8_in128_out64"
+    ],
+    "statuses": [],
+    "stream": null,
+    "token_sources": [],
+    "text": null,
+    "window": null,
+    "completed_by_ns": null,
+    "latency": null
+  },
+  "params": "case=c8_in128_out64&phase=measured",
+  "fingerprint": "sha256:cfb96db314262a6265906d892925bbbb03e5156bafb09ad3484000739c3f8558",
+  "size": 60,
+  "pooled_cases": 1,
+  "whole_case": "c8_in128_out64",
+  "cohort": {
+    "valid": true,
+    "issues": [],
+    "reason": null
+  },
+  "rate": {
+    "eligible": true,
+    "rule": "case",
+    "reason": null,
+    "interval": {
+      "kind": "measured_span",
+      "started_at_ns": "1790000000005000000",
+      "ended_at_ns": "1790000001765441000",
+      "seconds": 1.760441,
+      "numerator_cohort": "all_measured"
+    }
+  },
+  "searched_fields": []
+}

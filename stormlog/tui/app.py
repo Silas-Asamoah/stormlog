@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -28,6 +29,14 @@ from textual.widgets import (
 )
 
 from stormlog.formatting import format_bytes
+from stormlog.outliers import (
+    ComparisonFilter,
+    ComparisonResult,
+    compare_events,
+    describe_placement,
+    empty_side_reasons,
+    split_events,
+)
 from stormlog.session import (
     SESSION_STATUS_COMPLETED,
     SESSION_STATUS_RUNNING,
@@ -88,6 +97,7 @@ from .widgets import (
     GPUStatsTable,
     KeyValueTable,
     MarkdownPanel,
+    OutlierComparisonTable,
     ProfileResultsTable,
     TimelineCanvas,
 )
@@ -254,12 +264,69 @@ def _build_visual_markdown() -> str:
     return tui_builders.build_visual_markdown()
 
 
+_DIAGNOSTICS_COMPARE_GROUP = "diagnostics-compare"
+
+
+def _compare_rank_with_rest(
+    events: list[TelemetryEvent], rank: int, rank_filtered: bool = False
+) -> ComparisonResult:
+    """Compare ``rank`` with the other ranks among ``events``.
+
+    ``rank_filtered`` says the rank filter already cut ``events`` to the
+    ranks shown, so an empty side may only mean the filter hid the ranks
+    it needs, and its reason says so.
+    """
+    filters = ComparisonFilter(scope="rank", rank=rank)
+    selection, baseline = split_events(filters, events)
+    reasons = empty_side_reasons(filters, selection, baseline)
+    if rank_filtered:
+        shown = {
+            "selection": f"no events among the ranks shown have rank {rank}",
+            "baseline": (
+                f"no events among the ranks shown have a rank other than {rank}"
+            ),
+        }
+        reasons = {side: shown[side] for side in reasons}
+    return compare_events(
+        selection,
+        baseline,
+        scope="rank",
+        criteria=filters.applied_criteria(),
+        empty_reasons=reasons,
+    )
+
+
+def _comparison_log_lines(rank: int, result: ComparisonResult) -> list[str]:
+    summary = (
+        f"Rank {rank}: {result.selection.event_count} events vs "
+        f"{result.baseline.event_count} from ranks "
+        f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+    )
+    if result.fields:
+        top = result.fields[0]
+        summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
+    placement = [
+        f"{side} ran on: {describe_placement(group)}"
+        for side, group in (
+            ("Selection", result.selection),
+            ("Baseline", result.baseline),
+        )
+        if group.event_count
+    ]
+    return [summary, *placement, *result.warnings]
+
+
 def _build_diagnostics_markdown() -> str:
     return tui_builders.build_diagnostics_markdown()
 
 
 def _memory_gib(values: list[Any]) -> list[float | None]:
     return [None if value is None else value / 1024**3 for value in values]
+
+
+def _with_nan_gaps(values: list[float | None]) -> list[float]:
+    """Matplotlib's spelling of a missing reading: NaN, drawn as a gap."""
+    return [math.nan if value is None else value for value in values]
 
 
 def _timeline_series_labels(timeline: dict[str, Any]) -> tuple[str, str, str]:
@@ -481,6 +548,9 @@ class GPUMemoryProfilerTUI(App):
         )
         self.diagnostics_anomaly_table = AnomalySummaryTable(
             id="diagnostics-anomaly-table"
+        )
+        self.diagnostics_compare_table = OutlierComparisonTable(
+            id="diagnostics-compare-table"
         )
         self.diagnostics_log = RichLog(
             highlight=True, markup=True, id="diagnostics-log"
@@ -726,12 +796,18 @@ class GPUMemoryProfilerTUI(App):
                             id="btn-diag-apply-session",
                             variant="primary",
                         ),
+                        Button(
+                            "Compare Rank",
+                            id="btn-diag-compare-rank",
+                            variant="warning",
+                        ),
                         id="diagnostics-controls-row2",
                         classes="controls",
                     ),
                     self.diagnostics_rank_table,
                     self.diagnostics_timeline_canvas,
                     self.diagnostics_anomaly_table,
+                    self.diagnostics_compare_table,
                     self.diagnostics_log,
                 )
 
@@ -878,6 +954,7 @@ class GPUMemoryProfilerTUI(App):
             "btn-diag-load-artifacts": self.load_diagnostics_artifacts,
             "btn-diag-refresh": self.refresh_diagnostics,
             "btn-diag-apply-session": self.apply_diagnostics_session_selection,
+            "btn-diag-compare-rank": self.compare_diagnostics_rank,
             "btn-refresh-pt-profiles": self.refresh_pytorch_profiles,
             "btn-clear-pt-profiles": self.clear_pytorch_profiles,
             "btn-refresh-tf-profiles": self.refresh_tensorflow_profiles,
@@ -1574,6 +1651,54 @@ class GPUMemoryProfilerTUI(App):
             f"(session={result.selected_session_id}).",
         )
 
+    async def compare_diagnostics_rank(self) -> None:
+        rank = self._diagnostics_active_rank
+        if rank is None or not self._diagnostics_events:
+            self.log_diagnostics_message(
+                "Compare", "Load diagnostics and select a rank row first."
+            )
+            return
+        visible = self._diagnostics_selected_ranks
+        events = [
+            event
+            for event in self._diagnostics_events
+            if visible is None or event.rank in visible
+        ]
+        # A worker keeps the app's message queue free while the comparison
+        # runs, so a second click is handled at once instead of after the
+        # first comparison. exclusive=True cancels the comparison still
+        # running; a cancelled worker stops at its await and never writes,
+        # so the table and log always show the latest click. Cancelling only
+        # stops the result from being written: the thread computing it
+        # cannot be interrupted and runs to completion.
+        self.run_worker(
+            self._compare_rank_in_worker(events, rank, visible is not None),
+            name="diagnostics-compare",
+            group=_DIAGNOSTICS_COMPARE_GROUP,
+            exclusive=True,
+        )
+
+    async def _compare_rank_in_worker(
+        self, events: list[TelemetryEvent], rank: int, rank_filtered: bool
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(
+                _compare_rank_with_rest, events, rank, rank_filtered
+            )
+        except Exception as exc:
+            message = f"Comparison failed: {exc}"
+            self.diagnostics_compare_table.update_rows([], empty_message=message)
+            self.log_diagnostics_message("Compare", message)
+            return
+        self.diagnostics_compare_table.update_rows(
+            list(result.fields),
+            empty_message="Comparison ran; no fields to rank.",
+            notes=list(result.warnings),
+        )
+        self.log_diagnostics_message(
+            "Compare", "\n".join(_comparison_log_lines(rank, result))
+        )
+
     async def refresh_diagnostics(self) -> None:
         if self._diagnostics_source == "live":
             session = self.tracker_session
@@ -1874,6 +1999,10 @@ class GPUMemoryProfilerTUI(App):
     def _refresh_diagnostics_model(
         self, extra_warnings: list[str] | None = None
     ) -> None:
+        # The events or the ranks shown have changed, so a comparison still
+        # running describes data that is no longer shown and must not be
+        # written into the table or the log.
+        self.workers.cancel_group(self, _DIAGNOSTICS_COMPARE_GROUP)
         if not self._diagnostics_events:
             self._diagnostics_model = None
             self._clear_diagnostics_views()
@@ -1909,6 +2038,7 @@ class GPUMemoryProfilerTUI(App):
     def _clear_diagnostics_views(self) -> None:
         self.diagnostics_rank_table.update_rows([])
         self.diagnostics_anomaly_table.update_rows([])
+        self.diagnostics_compare_table.update_rows([])
         self.diagnostics_timeline_canvas.render_placeholder(
             "No distributed timelines yet. Load live or artifact data."
         )
@@ -1972,7 +2102,7 @@ class GPUMemoryProfilerTUI(App):
             ax = fig.add_subplot(1, 1, 1)
             ax.plot(
                 rel_times,
-                allocated_gb,
+                _with_nan_gaps(allocated_gb),
                 label=primary_label,
                 color="tab:blue",
                 marker=line_marker,
@@ -1980,7 +2110,7 @@ class GPUMemoryProfilerTUI(App):
             if reserved_gb:
                 ax.plot(
                     rel_times,
-                    reserved_gb,
+                    _with_nan_gaps(reserved_gb),
                     label=secondary_label,
                     color="tab:red",
                     marker=line_marker,
