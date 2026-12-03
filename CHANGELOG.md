@@ -320,8 +320,8 @@ the flaky benchmark memory gates
   description of a running vLLM server from the host that serves it
   (`stormlog.infer.server_description` v1): its process tree from `/proc`,
   its GPUs from NVML, its model files, its start-up log (`--server-log`),
-  its Python and package versions (`--python`, by default the server's own
-  interpreter, found on the server's `PATH`), and the kept environment
+  its Python and package versions (`--python`, disabled by default; an
+  explicit trusted path or same-user `auto` opts in), and the kept environment
   (vLLM's, NCCL's, CUDA's and PyTorch's settings, and those that change
   performance from outside them, such as `LD_PRELOAD`, `OMP_NUM_THREADS`
   and `TORCHINDUCTOR_`, `TRITON_` and `CUBLAS_`), with no credentials and a
