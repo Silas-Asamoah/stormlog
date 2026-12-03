@@ -1,7 +1,7 @@
 black==26.10.1
 isort==9.0.2
 flake8==7.4.1
-mypy==2.4.0
+mypy==2.4.1
 rich==15.0.0
 # matplotlib and numpy ship type annotations. Installed here, they let
 # `mypy stormlog/` check calls into them; without them mypy treats both
