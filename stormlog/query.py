@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -43,7 +43,11 @@ from .issues import (
 from .outliers import (
     ComparisonFilter,
     ComparisonResult,
+    IssueHit,
     compare_events,
+    empty_side_reasons,
+    fingerprint_empty_reasons,
+    issue_defining_fields,
     split_events,
     split_fingerprint_events,
 )
@@ -849,24 +853,26 @@ class QueryStore:
             )
         ]
         warnings = [warning.message for warning in self.catalog.warnings]
+        excluded: tuple[str, ...] = ()
         if filters.scope == "fingerprint":
-            selection, baseline = self._fingerprint_split(filters, events, warnings)
+            selection, baseline, excluded, empty_reasons = self._fingerprint_split(
+                filters, events, warnings
+            )
         else:
             selection, baseline = split_events(filters, events)
+            empty_reasons = empty_side_reasons(filters, selection, baseline)
         return compare_events(
             selection,
             baseline,
             scope=filters.scope,
+            excluded_fields=excluded,
             fields=filters.fields,
             max_values=filters.max_values,
             min_events=filters.min_events,
             limit=filters.limit,
-            criteria={
-                key: value
-                for key, value in asdict(filters).items()
-                if value is not None and value != ()
-            },
+            criteria=filters.applied_criteria(),
             warnings=warnings,
+            empty_reasons=empty_reasons,
         )
 
     def _fingerprint_split(
@@ -874,23 +880,46 @@ class QueryStore:
         filters: ComparisonFilter,
         events: Sequence[TelemetryEvent],
         warnings: list[str],
-    ) -> tuple[list[TelemetryEvent], list[TelemetryEvent]]:
+    ) -> tuple[
+        list[TelemetryEvent], list[TelemetryEvent], tuple[str, ...], dict[str, str]
+    ]:
+        """Return the issue's events, neighbors, defining fields and empty reasons."""
         issues = self.list_issues(IssueFilter(fingerprint_id=filters.fingerprint_id))
         if not issues:
             warnings.append(f"no issue has fingerprint {filters.fingerprint_id}")
-            return [], []
-        hits = [
-            (link.session_id, link.rank, link.timestamp_ns)
-            for link in issues[0].evidence
-        ]
-        return split_fingerprint_events(
+            return [], [], (), {}
+        fingerprint = issues[0].fingerprint
+        split = split_fingerprint_events(
             [
                 event
                 for event in events
                 if filters.job_id is None or event.job_id == filters.job_id
             ],
-            hits,
-            window_ns=filters.window_ns,
+            [
+                _issue_hit(link, filters.neighbor_window_ns)
+                for link in issues[0].evidence
+            ],
+            window_ns=filters.neighbor_window_ns,
+        )
+        if split.unmatched_hits:
+            warnings.append(
+                f"{split.unmatched_hits} of {split.hit_count} issue hits matched "
+                "no telemetry event"
+            )
+        # Only when every hit is an event do the event fields follow from the
+        # issue. A bundle hit stands for the ordinary samples before its dump,
+        # and the tracker writes an OOM error event next to the bundle it
+        # dumps, so most real OOM issues mix both kinds of hit.
+        event_hits = all(
+            link.source_kind != "oom_bundle" for link in issues[0].evidence
+        )
+        return (
+            split.selection,
+            split.baseline,
+            issue_defining_fields(
+                fingerprint.kind, fingerprint.dimensions, event_hits=event_hits
+            ),
+            fingerprint_empty_reasons(split, filters.neighbor_window_ns),
         )
 
     def list_issues(
@@ -1433,6 +1462,56 @@ class QueryStore:
 def open(paths: Sequence[str | Path]) -> QueryStore:
     """Open one or more local artifact paths for in-process querying."""
     return QueryStore(ArtifactCatalog(paths))
+
+
+def _issue_hit(link: IssueEvidenceLink, window_ns: int) -> IssueHit:
+    """Locate one piece of issue evidence in the telemetry.
+
+    Telemetry-event evidence names its event exactly. An OOM flight-recorder
+    bundle is stamped with its creation time, which no event shares, so it
+    stands for the events it captured when the bundle kept them, and
+    otherwise for its session's events (of its rank, when known) in the
+    ``window_ns`` before the bundle was written. ``created_at_utc`` is kept
+    to the whole second, so the span runs one second past it.
+    """
+    if link.source_kind != "oom_bundle" or link.timestamp_ns is None:
+        return IssueHit(link.session_id, link.timestamp_ns, link.rank)
+    return IssueHit(
+        link.session_id,
+        link.timestamp_ns,
+        link.rank,
+        event_keys=_bundle_event_keys(link.bundle_path, link.session_id),
+        span=(
+            link.timestamp_ns - window_ns,
+            link.timestamp_ns + _BUNDLE_TIME_RESOLUTION_NS,
+        ),
+    )
+
+
+_BUNDLE_TIME_RESOLUTION_NS = 1_000_000_000
+
+
+def _bundle_event_keys(
+    bundle_path: str | None, session_id: str | None
+) -> frozenset[tuple[int | None, int]]:
+    """Return ``(rank, timestamp_ns)`` of the session events a bundle captured."""
+    if bundle_path is None:
+        return frozenset()
+    try:
+        records = json.loads((Path(bundle_path) / "events.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(records, list):
+        return frozenset()
+    keys: set[tuple[int | None, int]] = set()
+    for record in records:
+        try:
+            event = telemetry_event_from_record(record, default_session_id=session_id)
+        except (TypeError, ValueError):
+            continue
+        if event.session_id == session_id:
+            keys.add((event.rank, event.timestamp_ns))
+    return frozenset(keys)
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:

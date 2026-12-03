@@ -484,8 +484,16 @@ def test_query_compare_table_lists_fields_and_warns_on_stderr(
     captured = capsys.readouterr()
     lines = captured.out.splitlines()
     assert lines[0] == "Selection: 5 events; baseline: 5 events"
-    assert lines[1].split()[:4] == ["Field", "Kind", "Score", "Confidence"]
-    assert "allocator_reserved_bytes" in lines[3]
+    assert lines[1].startswith("Selection ran on: host ")
+    assert "; rank 1; " in lines[1]
+    assert lines[2].startswith("Baseline ran on: host ")
+    assert "; rank 0; " in lines[2]
+    assert lines[3] == (
+        "Not compared (defines the selection): "
+        "host, device_id, rank, local_rank, world_size"
+    )
+    assert lines[4].split()[:4] == ["Field", "Kind", "Score", "Confidence"]
+    assert "allocator_reserved_bytes" in lines[6]
     assert "median 900.00 B vs 150.00 B" in captured.out
     assert "degraded: 100% vs 0%" in captured.out
     assert "small_selection, small_baseline" in captured.out
@@ -503,6 +511,76 @@ def test_query_compare_scope_without_required_flags_is_usage_error(
 
     assert "window scope requires time_start_ns, time_end_ns" in (
         capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["session", "--session", "s", "--rank", "1"],
+            "session scope does not use rank",
+        ),
+        (
+            [
+                "session",
+                "--session",
+                "s",
+                "--time-start-ns",
+                "10",
+                "--time-end-ns",
+                "20",
+            ],
+            "session scope does not use time_start_ns, time_end_ns",
+        ),
+        (
+            ["rank", "--rank", "1", "--window-ns", "5"],
+            "rank scope does not use window_ns",
+        ),
+        (
+            ["fingerprint", "--fingerprint-id", "x", "--session", "s"],
+            "fingerprint scope does not use session_id",
+        ),
+        (
+            ["rank", "--rank", "1", "--baseline-session", "b"],
+            "rank scope does not use baseline_session_ids",
+        ),
+    ],
+)
+def test_query_compare_rejects_flags_its_scope_ignores(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    message: str,
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path, per_rank=1)
+
+    assert query_main(["compare", argv[0], str(path), *argv[1:]]) == 2
+
+    assert message in capsys.readouterr().err
+
+
+def test_query_compare_json_echoes_only_applied_criteria(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "track.json"
+    _write_rank_split(path)
+
+    argv = ["compare", "rank", str(path), "--rank", "7", "--json"]
+    assert query_main(argv) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["criteria"] == {
+        "scope": "rank",
+        "rank": 7,
+        "max_values": 50,
+        "min_events": 30,
+    }
+    assert (
+        "selection has no events (no events have rank 7); nothing to compare"
+        in payload["warnings"]
     )
 
 

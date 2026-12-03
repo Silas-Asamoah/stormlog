@@ -33,6 +33,8 @@ from stormlog.outliers import (
     ComparisonFilter,
     ComparisonResult,
     compare_events,
+    describe_placement,
+    empty_side_reasons,
     split_events,
 )
 from stormlog.session import (
@@ -262,13 +264,56 @@ def _build_visual_markdown() -> str:
     return tui_builders.build_visual_markdown()
 
 
+_DIAGNOSTICS_COMPARE_GROUP = "diagnostics-compare"
+
+
 def _compare_rank_with_rest(
-    events: list[TelemetryEvent], rank: int
+    events: list[TelemetryEvent], rank: int, rank_filtered: bool = False
 ) -> ComparisonResult:
-    selection, baseline = split_events(
-        ComparisonFilter(scope="rank", rank=rank), events
+    """Compare ``rank`` with the other ranks among ``events``.
+
+    ``rank_filtered`` says the rank filter already cut ``events`` to the
+    ranks shown, so an empty side may only mean the filter hid the ranks
+    it needs, and its reason says so.
+    """
+    filters = ComparisonFilter(scope="rank", rank=rank)
+    selection, baseline = split_events(filters, events)
+    reasons = empty_side_reasons(filters, selection, baseline)
+    if rank_filtered:
+        shown = {
+            "selection": f"no events among the ranks shown have rank {rank}",
+            "baseline": (
+                f"no events among the ranks shown have a rank other than {rank}"
+            ),
+        }
+        reasons = {side: shown[side] for side in reasons}
+    return compare_events(
+        selection,
+        baseline,
+        scope="rank",
+        criteria=filters.applied_criteria(),
+        empty_reasons=reasons,
     )
-    return compare_events(selection, baseline, scope="rank", criteria={"rank": rank})
+
+
+def _comparison_log_lines(rank: int, result: ComparisonResult) -> list[str]:
+    summary = (
+        f"Rank {rank}: {result.selection.event_count} events vs "
+        f"{result.baseline.event_count} from ranks "
+        f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+    )
+    if result.fields:
+        top = result.fields[0]
+        summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
+    placement = [
+        f"{side} ran on: {describe_placement(group)}"
+        for side, group in (
+            ("Selection", result.selection),
+            ("Baseline", result.baseline),
+        )
+        if group.event_count
+    ]
+    return [summary, *placement, *result.warnings]
 
 
 def _build_diagnostics_markdown() -> str:
@@ -1619,17 +1664,40 @@ class GPUMemoryProfilerTUI(App):
             for event in self._diagnostics_events
             if visible is None or event.rank in visible
         ]
-        result = await asyncio.to_thread(_compare_rank_with_rest, events, rank)
-        self.diagnostics_compare_table.update_rows(list(result.fields))
-        summary = (
-            f"Rank {rank}: {result.selection.event_count} events vs "
-            f"{result.baseline.event_count} from ranks "
-            f"{', '.join(map(str, result.baseline.ranks)) or '-'}."
+        # A worker keeps the app's message queue free while the comparison
+        # runs, so a second click is handled at once instead of after the
+        # first comparison. exclusive=True cancels the comparison still
+        # running; a cancelled worker stops at its await and never writes,
+        # so the table and log always show the latest click. Cancelling only
+        # stops the result from being written: the thread computing it
+        # cannot be interrupted and runs to completion.
+        self.run_worker(
+            self._compare_rank_in_worker(events, rank, visible is not None),
+            name="diagnostics-compare",
+            group=_DIAGNOSTICS_COMPARE_GROUP,
+            exclusive=True,
         )
-        if result.fields:
-            top = result.fields[0]
-            summary += f" Top field: {top.field} ({top.score:.2f}, {top.confidence})."
-        self.log_diagnostics_message("Compare", "\n".join([summary, *result.warnings]))
+
+    async def _compare_rank_in_worker(
+        self, events: list[TelemetryEvent], rank: int, rank_filtered: bool
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(
+                _compare_rank_with_rest, events, rank, rank_filtered
+            )
+        except Exception as exc:
+            message = f"Comparison failed: {exc}"
+            self.diagnostics_compare_table.update_rows([], empty_message=message)
+            self.log_diagnostics_message("Compare", message)
+            return
+        self.diagnostics_compare_table.update_rows(
+            list(result.fields),
+            empty_message="Comparison ran; no fields to rank.",
+            notes=list(result.warnings),
+        )
+        self.log_diagnostics_message(
+            "Compare", "\n".join(_comparison_log_lines(rank, result))
+        )
 
     async def refresh_diagnostics(self) -> None:
         if self._diagnostics_source == "live":
@@ -1931,6 +1999,10 @@ class GPUMemoryProfilerTUI(App):
     def _refresh_diagnostics_model(
         self, extra_warnings: list[str] | None = None
     ) -> None:
+        # The events or the ranks shown have changed, so a comparison still
+        # running describes data that is no longer shown and must not be
+        # written into the table or the log.
+        self.workers.cancel_group(self, _DIAGNOSTICS_COMPARE_GROUP)
         if not self._diagnostics_events:
             self._diagnostics_model = None
             self._clear_diagnostics_views()

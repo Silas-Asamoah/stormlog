@@ -17,6 +17,7 @@ from .outliers import (
     DEFAULT_NEIGHBOR_WINDOW_NS,
     ELIGIBLE_FIELDS,
     describe_difference,
+    describe_placement,
 )
 
 if TYPE_CHECKING:
@@ -273,6 +274,13 @@ def _query_compare(
         f"Selection: {result.selection.event_count} events; "
         f"baseline: {result.baseline.event_count} events"
     )
+    for side, group in (("Selection", result.selection), ("Baseline", result.baseline)):
+        if group.event_count:
+            print(f"{side} ran on: {describe_placement(group)}")
+    if result.excluded_fields:
+        print(
+            f"Not compared (defines the selection): {', '.join(result.excluded_fields)}"
+        )
     _emit_rows(
         [_comparison_table_row(row) for row in result.fields],
         output_mode,
@@ -491,7 +499,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Baseline session for session scope; repeat for several",
     )
     compare.add_argument("--fingerprint-id")
-    compare.add_argument("--window-ns", type=int, default=DEFAULT_NEIGHBOR_WINDOW_NS)
+    compare.add_argument(
+        "--window-ns",
+        type=int,
+        help=(
+            "Fingerprint scope: how far around an issue hit a neighbor may be "
+            f"(default {DEFAULT_NEIGHBOR_WINDOW_NS} ns)"
+        ),
+    )
     compare.add_argument(
         "--field",
         action="append",

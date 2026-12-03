@@ -22,7 +22,7 @@ of ``high`` or ``low`` with reasons.
 from __future__ import annotations
 
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -33,7 +33,7 @@ import numpy as np
 from .correlation import DEFAULT_CORRELATION_WINDOW_NS
 from .derived_fields import DerivedFields, compute_event_fields
 from .formatting import format_bytes
-from .issues import normalized_error_stem
+from .issues import normalize_text_dimension, normalized_error_stem
 from .telemetry import TelemetryEvent
 from .telemetry_classification import event_backend, event_severity, is_alert_event
 
@@ -69,6 +69,13 @@ def _collector_error_stem(event: TelemetryEvent, _derived: DerivedFields) -> obj
     return None if error is None else normalized_error_stem(error)
 
 
+def _context_text(event: TelemetryEvent, _derived: DerivedFields) -> object:
+    # Alert contexts embed measurements ("High fragmentation: 40.1%"), so
+    # raw text gives almost every alert its own value. Numbers and hex are
+    # replaced as in issue fingerprints, keeping the rest of the message.
+    return None if event.context is None else normalize_text_dimension(event.context)
+
+
 def _hidden_gap_bytes(event: TelemetryEvent, _derived: DerivedFields) -> object:
     if event.device_used_bytes is None or event.allocator_reserved_bytes is None:
         return None
@@ -84,7 +91,7 @@ _CATEGORICAL_FIELDS: Mapping[str, _FieldExtractor] = {
     "collector_health_status": _metadata_value("collector_health_status"),
     "collector_last_error_stem": _collector_error_stem,
     "is_degraded_collector": _derived("is_degraded_collector"),
-    "context": _attribute("context"),
+    "context": _context_text,
     "host": _attribute("host"),
     "device_id": _attribute("device_id"),
     "rank": _attribute("rank"),
@@ -112,12 +119,92 @@ CATEGORICAL_FIELDS: tuple[str, ...] = tuple(_CATEGORICAL_FIELDS)
 NUMERIC_FIELDS: tuple[str, ...] = tuple(_NUMERIC_FIELDS)
 ELIGIBLE_FIELDS: tuple[str, ...] = CATEGORICAL_FIELDS + NUMERIC_FIELDS
 
-# The field that defines each scope cannot explain its own selection.
+# Fields fixed for a process that say where it ran. Rank and session scopes
+# compare different processes, so these differ between the sides by
+# construction (one rank per host or device, a rerun on another node) and
+# would top the ranking without explaining anything. Each side's group
+# summary lists their values instead. backend and collector are also fixed
+# per process, but they say how memory was measured, not where, so a side
+# measured differently stays visible in the ranking.
+PLACEMENT_FIELDS: tuple[str, ...] = (
+    "host",
+    "device_id",
+    "rank",
+    "local_rank",
+    "world_size",
+)
+
+# The fields that define each scope cannot explain its own selection.
 SCOPE_DEFINING_FIELDS: Mapping[ComparisonScope, tuple[str, ...]] = {
-    "rank": ("rank", "local_rank", "device_id"),
+    "rank": PLACEMENT_FIELDS,
     "window": (),
-    "session": (),
+    "session": PLACEMENT_FIELDS,
     "fingerprint": (),
+}
+
+# A grouped issue is defined by its kind and fingerprint dimensions, so the
+# fields they determine score about 1.0 on the issue's own events without
+# explaining anything. Each dimension maps to the eligible fields it fixes;
+# a dimension with no eligible counterpart maps to nothing.
+_COLLECTOR_FIELDS = ("collector", "is_degraded_collector")
+ISSUE_DIMENSION_FIELDS: Mapping[str, Mapping[str, tuple[str, ...]]] = {
+    "alert": {
+        "event_type": ("event_type",),
+        "severity": ("severity",),
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+        "category": ("context",),
+    },
+    "collector_degradation": {
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+        "health_status": ("collector_health_status",),
+        "error_stem": ("collector_last_error_stem",),
+    },
+    "oom": {"backend": ("backend",), "reason": ()},
+    "hidden_memory_anomaly": {
+        "classification": (),
+        "severity": (),
+        "phase": (),
+        "collector": _COLLECTOR_FIELDS,
+        "backend": ("backend",),
+    },
+}
+ISSUE_KIND_FIELDS: Mapping[str, tuple[str, ...]] = {"alert": ("is_alert",)}
+
+# An OOM issue found from OOM error events has those error events as its
+# hits, each carrying the out-of-memory message, so the event type, alert
+# flag, severity and message are the same on every hit. Hits from a
+# flight-recorder bundle are the ordinary samples before the dump, where
+# these fields still vary, so they apply only when some hit is an event.
+ISSUE_EVENT_HIT_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "oom": ("event_type", "is_alert", "severity", "context"),
+}
+
+# The raw counters each derived numeric field is computed from, as groups
+# of alternatives: a collector that reports every counter of some group as
+# partial leaves the derived field missing too. utilization_ratio divides
+# the allocated bytes, or the device's used bytes when allocated is not
+# available, by the device total, so it is missing only when the total is
+# partial or both of the others are.
+_DERIVED_FIELD_INPUTS: Mapping[str, tuple[tuple[str, ...], ...]] = {
+    "hidden_gap_bytes": (("device_used_bytes",), ("allocator_reserved_bytes",)),
+    "allocator_gap_bytes": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+    "utilization_ratio": (
+        ("allocator_allocated_bytes", "device_used_bytes"),
+        ("device_total_bytes",),
+    ),
+    "fragmentation_ratio": (
+        ("allocator_inactive_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
+    "allocator_cache_ratio": (
+        ("allocator_allocated_bytes",),
+        ("allocator_reserved_bytes",),
+    ),
 }
 
 _REQUIRED_SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
@@ -126,6 +213,26 @@ _REQUIRED_SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
     "session": ("session_id",),
     "fingerprint": ("fingerprint_id",),
 }
+
+# The selection arguments each scope applies. Any other selection argument
+# would be ignored by the split, so it is rejected instead of echoed back as
+# if it had narrowed the comparison.
+SCOPE_ARGUMENTS: Mapping[ComparisonScope, tuple[str, ...]] = {
+    "rank": ("rank", "session_id", "job_id"),
+    "window": ("session_id", "rank", "time_start_ns", "time_end_ns", "job_id"),
+    "session": ("session_id", "baseline_session_ids", "job_id"),
+    "fingerprint": ("fingerprint_id", "window_ns", "job_id"),
+}
+_SELECTION_ARGUMENTS: tuple[str, ...] = (
+    "session_id",
+    "job_id",
+    "rank",
+    "time_start_ns",
+    "time_end_ns",
+    "baseline_session_ids",
+    "fingerprint_id",
+    "window_ns",
+)
 
 
 @dataclass(frozen=True)
@@ -139,7 +246,8 @@ class ComparisonFilter:
     ``baseline_session_ids``, or every other session (within ``job_id``) when
     that is empty. ``fingerprint`` selects the events behind the grouped issue
     ``fingerprint_id`` against the events of the same session within
-    ``window_ns`` of a hit.
+    ``window_ns`` (default 60 s) of a hit. A selection argument the scope does
+    not use (see ``SCOPE_ARGUMENTS``) raises ``ValueError``.
 
     ``fields`` restricts the comparison to some eligible fields,
     ``max_values`` is the distinct-value count above which a categorical field
@@ -156,7 +264,7 @@ class ComparisonFilter:
     time_end_ns: int | None = None
     baseline_session_ids: tuple[str, ...] = ()
     fingerprint_id: str | None = None
-    window_ns: int = DEFAULT_NEIGHBOR_WINDOW_NS
+    window_ns: int | None = None
     fields: tuple[str, ...] = ()
     max_values: int = DEFAULT_MAX_VALUES
     min_events: int = DEFAULT_MIN_EVENTS
@@ -182,30 +290,85 @@ class ComparisonFilter:
             limit=self.limit,
         )
 
+    @property
+    def neighbor_window_ns(self) -> int:
+        """Return ``window_ns``, or its default when it was not set."""
+        return DEFAULT_NEIGHBOR_WINDOW_NS if self.window_ns is None else self.window_ns
+
+    def applied_criteria(self) -> dict[str, Any]:
+        """Return the arguments the comparison applies, to echo in its result.
+
+        Selection arguments the scope uses are listed when set, and the
+        neighbor window always in fingerprint scope. ``max_values`` and
+        ``min_events`` are always listed, ``fields`` and ``limit`` when set.
+        """
+        criteria: dict[str, Any] = {"scope": self.scope}
+        for name in SCOPE_ARGUMENTS[self.scope]:
+            value = getattr(self, name)
+            if value is not None and value != ():
+                criteria[name] = list(value) if isinstance(value, tuple) else value
+        if self.scope == "fingerprint":
+            criteria["window_ns"] = self.neighbor_window_ns
+        if self.fields:
+            criteria["fields"] = list(self.fields)
+        criteria["max_values"] = self.max_values
+        criteria["min_events"] = self.min_events
+        if self.limit is not None:
+            criteria["limit"] = self.limit
+        return criteria
+
+    def _unused_arguments(self) -> list[str]:
+        return [
+            name
+            for name in _SELECTION_ARGUMENTS
+            if name not in SCOPE_ARGUMENTS[self.scope]
+            and getattr(self, name) not in (None, ())
+        ]
+
     def _validate_scope_arguments(self) -> None:
+        unused = self._unused_arguments()
+        if unused:
+            raise ValueError(f"{self.scope} scope does not use {', '.join(unused)}")
         if (
             self.time_start_ns is not None
             and self.time_end_ns is not None
             and self.time_start_ns >= self.time_end_ns
         ):
             raise ValueError("time_start_ns must be earlier than time_end_ns")
-        if self.baseline_session_ids and self.scope != "session":
-            raise ValueError("baseline sessions only apply to session scope")
         if self.session_id is not None and self.session_id in self.baseline_session_ids:
             raise ValueError("the selected session cannot also be a baseline session")
-        if self.window_ns <= 0:
+        if self.window_ns is not None and self.window_ns <= 0:
             raise ValueError("window_ns must be > 0")
 
 
 @dataclass(frozen=True)
 class ComparisonGroup:
-    """Size and identity of one side of a comparison."""
+    """Size, identity and placement of one side of a comparison.
+
+    ``hosts``, ``device_ids``, ``ranks``, ``local_ranks`` and ``world_sizes``
+    list the distinct values of the placement fields, which rank and session
+    scopes do not rank.
+    """
 
     event_count: int
     session_ids: tuple[str, ...] = ()
     ranks: tuple[int, ...] = ()
     start_ns: int | None = None
     end_ns: int | None = None
+    hosts: tuple[str, ...] = ()
+    device_ids: tuple[int, ...] = ()
+    local_ranks: tuple[int, ...] = ()
+    world_sizes: tuple[int, ...] = ()
+
+    def placement(self) -> dict[str, tuple[object, ...]]:
+        """Return the distinct values of each placement field."""
+        return {
+            "host": self.hosts,
+            "device_id": self.device_ids,
+            "rank": self.ranks,
+            "local_rank": self.local_ranks,
+            "world_size": self.world_sizes,
+        }
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the group to a JSON-safe dictionary."""
@@ -215,6 +378,10 @@ class ComparisonGroup:
             "ranks": list(self.ranks),
             "start_ns": self.start_ns,
             "end_ns": self.end_ns,
+            "hosts": list(self.hosts),
+            "device_ids": list(self.device_ids),
+            "local_ranks": list(self.local_ranks),
+            "world_sizes": list(self.world_sizes),
         }
 
 
@@ -250,7 +417,9 @@ class FieldComparison:
     """How strongly one field separates the selection from the baseline.
 
     ``top_values`` is set for categorical fields; the median and p95 pairs
-    are set for numeric fields.
+    are set for numeric fields, and ``statistic`` holds their
+    Kolmogorov-Smirnov statistic over present values, so a reader can tell
+    whether the score came from the values or from the missing ratios.
     """
 
     field: str
@@ -267,6 +436,12 @@ class FieldComparison:
     baseline_median: float | None = None
     selection_p95: float | None = None
     baseline_p95: float | None = None
+    statistic: float | None = None
+
+    @property
+    def missing_delta(self) -> float:
+        """Absolute difference between the two sides' missing ratios."""
+        return abs(self.selection_missing_ratio - self.baseline_missing_ratio)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the field comparison to a JSON-safe dictionary."""
@@ -285,6 +460,7 @@ class FieldComparison:
             "baseline_median": self.baseline_median,
             "selection_p95": self.selection_p95,
             "baseline_p95": self.baseline_p95,
+            "statistic": self.statistic,
         }
 
 
@@ -307,7 +483,11 @@ class SkippedField:
 
 @dataclass(frozen=True)
 class ComparisonResult:
-    """Ranked fields that separate a selection from its baseline."""
+    """Ranked fields that separate a selection from its baseline.
+
+    ``excluded_fields`` lists the eligible fields left out because the
+    scope or the compared issue defines them.
+    """
 
     scope: ComparisonScope
     selection: ComparisonGroup
@@ -316,6 +496,7 @@ class ComparisonResult:
     skipped: Sequence[SkippedField] = ()
     criteria: Mapping[str, Any] = field(default_factory=dict)
     warnings: Sequence[str] = ()
+    excluded_fields: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the result to a JSON-safe dictionary."""
@@ -328,8 +509,125 @@ class ComparisonResult:
             "baseline": self.baseline.as_dict(),
             "fields": [row.as_dict() for row in self.fields],
             "skipped": [row.as_dict() for row in self.skipped],
+            "excluded_fields": list(self.excluded_fields),
             "warnings": list(self.warnings),
         }
+
+
+def empty_side_reasons(
+    filters: ComparisonFilter,
+    selection: Sequence[TelemetryEvent],
+    baseline: Sequence[TelemetryEvent],
+) -> dict[str, str]:
+    """Name the filter that left each empty side of a comparison empty.
+
+    Covers the ``rank``, ``window`` and ``session`` scopes; fingerprint scope
+    reports unmatched issue hits itself, and an empty baseline through
+    :func:`fingerprint_empty_reasons`.
+
+    Returns:
+        A reason per empty side, keyed ``selection`` or ``baseline``.
+    """
+    if filters.scope == "fingerprint" or (selection and baseline):
+        return {}
+    where = _limits_label(filters)
+    if not selection and not baseline and filters.scope != "session":
+        # Both sides come from one pool of events, and nothing passed its limits.
+        reason = f"no events{where}"
+        return {"selection": reason, "baseline": reason}
+    reasons = dict(
+        zip(("selection", "baseline"), _SIDE_REASONS[filters.scope](filters, where))
+    )
+    if selection:
+        del reasons["selection"]
+    if baseline:
+        del reasons["baseline"]
+    return reasons
+
+
+def fingerprint_empty_reasons(
+    split: FingerprintSplit, window_ns: int
+) -> dict[str, str]:
+    """Say why a fingerprint comparison found its issue's events but no baseline.
+
+    An empty selection is reported as unmatched issue hits instead.
+
+    Args:
+        split: The split of the issue's events and their neighbors.
+        window_ns: The neighbor window the split used.
+
+    Returns:
+        ``{"baseline": reason}`` when the selection has events and the
+        baseline has none, otherwise an empty mapping.
+    """
+    if not split.selection or split.baseline:
+        return {}
+    if split.spanned_hits == split.hit_count - split.unmatched_hits:
+        # Every matched hit was matched by its span. The same window sets
+        # the span before an OOM bundle and the reach around it, so when the
+        # session's events all lie in that span they are all selected and
+        # nothing is left to compare against. When a hit also selected
+        # events exactly, those may have no neighbors for another reason.
+        return {
+            "baseline": (
+                "the span before an OOM bundle took every event near it "
+                f"(window_ns={window_ns}); a --window-ns shorter than the "
+                "events before the dump leaves the earlier ones as the "
+                "baseline"
+            )
+        }
+    return {
+        "baseline": (
+            "no other event of the issue's sessions lies within "
+            f"window_ns={window_ns} of its events"
+        )
+    }
+
+
+def _limits_label(filters: ComparisonFilter) -> str:
+    parts = []
+    if filters.session_id is not None and filters.scope != "session":
+        parts.append(f" in session {filters.session_id}")
+    if filters.rank is not None and filters.scope == "window":
+        parts.append(f" of rank {filters.rank}")
+    if filters.job_id is not None:
+        parts.append(f" with job_id {filters.job_id}")
+    return "".join(parts)
+
+
+def _rank_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    return (
+        f"no events have rank {filters.rank}{where}",
+        f"no events have a rank other than {filters.rank}{where}",
+    )
+
+
+def _window_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    span = f"[{filters.time_start_ns}, {filters.time_end_ns})"
+    return (
+        f"no events{where} fall in {span}",
+        f"every event{where} falls in {span}",
+    )
+
+
+def _session_reasons(filters: ComparisonFilter, where: str) -> tuple[str, str]:
+    if filters.baseline_session_ids:
+        baseline = (
+            f"no events in baseline sessions "
+            f"{', '.join(filters.baseline_session_ids)}{where}"
+        )
+    else:
+        baseline = f"no session other than {filters.session_id} has events{where}"
+    return f"no events in session {filters.session_id}{where}", baseline
+
+
+_SIDE_REASONS: Mapping[
+    ComparisonScope, Callable[[ComparisonFilter, str], tuple[str, str]]
+] = {
+    "rank": _rank_reasons,
+    "window": _window_reasons,
+    "session": _session_reasons,
+}
 
 
 def split_events(
@@ -393,72 +691,253 @@ def _side(filters: ComparisonFilter, event: TelemetryEvent) -> bool | None:
     return False
 
 
+@dataclass(frozen=True)
+class IssueHit:
+    """Where one piece of issue evidence lies in the telemetry.
+
+    A hit names the events it stands for in one of two ways. Exact events
+    are ``(rank, timestamp_ns)`` pairs within ``session_id``: ``event_keys``
+    when the evidence lists the events it covers itself (an OOM
+    flight-recorder bundle keeps the events it captured), otherwise the
+    hit's own ``rank`` and ``timestamp_ns`` unless ``span`` is set. A
+    ``None`` rank matches any rank. When no exact event is in the telemetry
+    and ``span`` is set, the hit stands for the session's events (of
+    ``rank``, when known) in ``[span[0], span[1])`` instead.
+    """
+
+    session_id: str | None
+    timestamp_ns: int | None
+    rank: int | None = None
+    event_keys: frozenset[tuple[int | None, int]] = frozenset()
+    span: tuple[int, int] | None = None
+
+    def exact_keys(self) -> frozenset[tuple[int | None, int]]:
+        """Return the ``(rank, timestamp_ns)`` of the events the hit names."""
+        if self.event_keys:
+            return self.event_keys
+        if self.timestamp_ns is None or self.span is not None:
+            return frozenset()
+        return frozenset({(self.rank, self.timestamp_ns)})
+
+    def covers_in_span(self, event: TelemetryEvent) -> bool:
+        """Return whether ``event`` falls in the hit's fallback span."""
+        if self.span is None or event.session_id != self.session_id:
+            return False
+        if self.rank is not None and event.rank != self.rank:
+            return False
+        return self.span[0] <= event.timestamp_ns < self.span[1]
+
+
+@dataclass(frozen=True)
+class FingerprintSplit:
+    """One issue's events, their neighbors, and how many hits found none.
+
+    ``spanned_hits`` counts the hits that matched no event exactly and stand
+    for the events in their span instead.
+    """
+
+    selection: list[TelemetryEvent]
+    baseline: list[TelemetryEvent]
+    hit_count: int
+    unmatched_hits: int
+    spanned_hits: int = 0
+
+
 def split_fingerprint_events(
     events: Sequence[TelemetryEvent],
-    hits: Iterable[tuple[str | None, int | None, int | None]],
+    hits: Iterable[IssueHit],
     *,
     window_ns: int = DEFAULT_NEIGHBOR_WINDOW_NS,
-) -> tuple[list[TelemetryEvent], list[TelemetryEvent]]:
+) -> FingerprintSplit:
     """Split events into one issue's hits and their neighboring events.
 
     Args:
         events: Candidate events, already loaded.
-        hits: ``(session_id, rank, timestamp_ns)`` for each piece of issue
-            evidence. Hits without a session or timestamp cannot be matched to
-            telemetry and are ignored; a ``None`` rank matches any rank.
-        window_ns: How far before and after each hit a neighbor may be.
+        hits: Where each piece of issue evidence lies. Hits without a session
+            or timestamp cannot be matched to telemetry and count as
+            unmatched.
+        window_ns: How far before the first and after the last event a hit
+            selected a neighbor may be.
 
     Returns:
-        The events that are issue hits, and the other events of the same
-        session that lie within ``window_ns`` of a hit.
+        The events the hits stand for, the other events of the same sessions
+        within ``window_ns`` of a hit, and the number of hits that matched no
+        event.
     """
-    hit_keys: set[tuple[str, int | None, int]] = set()
-    hit_times: dict[str, list[int]] = defaultdict(list)
-    for session_id, rank, timestamp_ns in hits:
-        if session_id is None or timestamp_ns is None:
-            continue
-        hit_keys.add((session_id, rank, timestamp_ns))
-        hit_times[session_id].append(timestamp_ns)
-    for times in hit_times.values():
-        times.sort()
+    all_hits = list(hits)
+    located = _located_hits(all_hits)
+    sessions = {hit.session_id for hit in located}
+    candidates = [event for event in events if event.session_id in sessions]
+    matched = _match_exact_hits(candidates, located)
+    spanned = _match_span_hits(candidates, located, matched)
+    selected = {index for indices in matched.values() for index in indices}
+    reach = _hit_reach(candidates, located, matched, window_ns)
     selection: list[TelemetryEvent] = []
     baseline: list[TelemetryEvent] = []
-    for event in events:
-        session_times = hit_times.get(event.session_id)
-        if not session_times:
-            continue
-        key = (event.session_id, event.rank, event.timestamp_ns)
-        if key in hit_keys or (event.session_id, None, event.timestamp_ns) in hit_keys:
+    for index, event in enumerate(candidates):
+        if index in selected:
             selection.append(event)
-        elif _near_any(session_times, event.timestamp_ns, window_ns):
+        elif _within_reach(reach, event):
             baseline.append(event)
-    return selection, baseline
+    return FingerprintSplit(
+        selection=selection,
+        baseline=baseline,
+        hit_count=len(all_hits),
+        unmatched_hits=len(all_hits) - len(matched),
+        spanned_hits=spanned,
+    )
 
 
-def _near_any(sorted_times: Sequence[int], timestamp_ns: int, window_ns: int) -> bool:
-    index = bisect_left(sorted_times, timestamp_ns - window_ns)
-    return index < len(sorted_times) and sorted_times[index] <= timestamp_ns + window_ns
+def _located_hits(hits: Sequence[IssueHit]) -> list[IssueHit]:
+    """Return the hits that carry both a session and a timestamp."""
+    return [
+        hit
+        for hit in hits
+        if hit.session_id is not None and hit.timestamp_ns is not None
+    ]
+
+
+def _match_exact_hits(
+    candidates: Sequence[TelemetryEvent], hits: Sequence[IssueHit]
+) -> dict[int, list[int]]:
+    """Return, per hit that names an event exactly, the indices it selects."""
+    hits_by_key: dict[tuple[str | None, int | None, int], list[int]] = defaultdict(list)
+    for hit_index, hit in enumerate(hits):
+        for rank, timestamp_ns in hit.exact_keys():
+            hits_by_key[(hit.session_id, rank, timestamp_ns)].append(hit_index)
+    matched: dict[int, list[int]] = defaultdict(list)
+    for index, event in enumerate(candidates):
+        found = hits_by_key.get(
+            (event.session_id, event.rank, event.timestamp_ns), []
+        ) + hits_by_key.get((event.session_id, None, event.timestamp_ns), [])
+        for hit_index in found:
+            matched[hit_index].append(index)
+    return dict(matched)
+
+
+def _match_span_hits(
+    candidates: Sequence[TelemetryEvent],
+    hits: Sequence[IssueHit],
+    matched: dict[int, list[int]],
+) -> int:
+    """Add the span events of each hit no exact event matched to ``matched``.
+
+    Returns:
+        How many hits were matched by their span.
+    """
+    spanned = 0
+    timelines: dict[str | None, _Timeline] | None = None
+    for hit_index, hit in enumerate(hits):
+        if hit_index in matched or hit.span is None:
+            continue
+        if timelines is None:
+            timelines = _session_timelines(candidates)
+        times, indices = timelines.get(hit.session_id, ([], []))
+        # Bisect to the span with its end included; covers_in_span decides
+        # the bounds and the rank.
+        first = bisect_left(times, hit.span[0])
+        last = bisect_right(times, hit.span[1])
+        covered = [
+            index
+            for index in indices[first:last]
+            if hit.covers_in_span(candidates[index])
+        ]
+        if covered:
+            matched[hit_index] = covered
+            spanned += 1
+    return spanned
+
+
+_Timeline = tuple[list[int], list[int]]
+
+
+def _session_timelines(
+    candidates: Sequence[TelemetryEvent],
+) -> dict[str | None, _Timeline]:
+    """Return, per session, its event timestamps in order and their indices."""
+    by_session: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
+    for index, event in enumerate(candidates):
+        by_session[event.session_id].append((event.timestamp_ns, index))
+    timelines: dict[str | None, _Timeline] = {}
+    for session_id, entries in by_session.items():
+        entries.sort()
+        timelines[session_id] = (
+            [timestamp for timestamp, _index in entries],
+            [index for _timestamp, index in entries],
+        )
+    return timelines
+
+
+_Reach = tuple[list[int], list[int]]
+
+
+def _hit_reach(
+    candidates: Sequence[TelemetryEvent],
+    hits: Sequence[IssueHit],
+    matched: Mapping[int, list[int]],
+    window_ns: int,
+) -> dict[str | None, _Reach]:
+    """Return, per session, the merged time ranges a neighbor may lie in.
+
+    A hit reaches ``window_ns`` before the first and after the last event it
+    selected, so evidence that names events missing from the telemetry, or a
+    span with no events near its ends, does not widen the baseline. Each
+    session maps to the sorted starts and the matching ends of
+    non-overlapping, inclusive ranges.
+    """
+    ranges: dict[str | None, list[tuple[int, int]]] = defaultdict(list)
+    for hit_index, indices in matched.items():
+        times = [candidates[index].timestamp_ns for index in indices]
+        ranges[hits[hit_index].session_id].append(
+            (min(times) - window_ns, max(times) + window_ns)
+        )
+    return {session: _merge_ranges(spans) for session, spans in ranges.items()}
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> _Reach:
+    starts: list[int] = []
+    ends: list[int] = []
+    for start, end in sorted(ranges):
+        if ends and start <= ends[-1]:
+            ends[-1] = max(ends[-1], end)
+        else:
+            starts.append(start)
+            ends.append(end)
+    return starts, ends
+
+
+def _within_reach(reach: Mapping[str | None, _Reach], event: TelemetryEvent) -> bool:
+    starts, ends = reach.get(event.session_id, ([], []))
+    index = bisect_right(starts, event.timestamp_ns) - 1
+    return index >= 0 and event.timestamp_ns <= ends[index]
 
 
 def describe_difference(row: FieldComparison) -> str:
     """Return a one-line, human-readable summary of a field's difference.
 
-    Categorical fields show the value whose share changed most; numeric fields
-    show the two medians, in bytes for byte counters, or the missing ratios
-    when one side has no values.
+    Categorical fields show the value whose share changed most. Numeric
+    fields describe what earned their score: the two medians (in bytes for
+    byte counters) when the values differ more than the missing ratios do,
+    the missing ratios when those differ more or one side has no values, and
+    both, medians first, when the two are equal and above zero.
     """
     if row.top_values:
         top = row.top_values[0]
         return f"{top.value}: {top.selection_share:.0%} vs {top.baseline_share:.0%}"
+    missing = (
+        f"missing {row.selection_missing_ratio:.0%} "
+        f"vs {row.baseline_missing_ratio:.0%}"
+    )
     if row.selection_median is None or row.baseline_median is None:
-        return (
-            f"missing {row.selection_missing_ratio:.0%} "
-            f"vs {row.baseline_missing_ratio:.0%}"
-        )
-    return (
+        return missing
+    medians = (
         f"median {_format_value(row.field, row.selection_median)} "
         f"vs {_format_value(row.field, row.baseline_median)}"
     )
+    statistic = row.score if row.statistic is None else row.statistic
+    if math.isclose(row.missing_delta, statistic, abs_tol=1e-9):
+        return f"{medians}; {missing}" if statistic > 0 else medians
+    return missing if row.missing_delta > statistic else medians
 
 
 def _format_value(name: str, value: float) -> str:
@@ -468,7 +947,7 @@ def _format_value(name: str, value: float) -> str:
 
 
 def describe_events(events: Sequence[TelemetryEvent]) -> ComparisonGroup:
-    """Summarize which sessions, ranks and time span a set of events covers."""
+    """Summarize the sessions, placement and time span a set of events covers."""
     if not events:
         return ComparisonGroup(event_count=0)
     timestamps = [event.timestamp_ns for event in events]
@@ -478,7 +957,27 @@ def describe_events(events: Sequence[TelemetryEvent]) -> ComparisonGroup:
         ranks=tuple(sorted({event.rank for event in events})),
         start_ns=min(timestamps),
         end_ns=max(timestamps),
+        hosts=tuple(sorted({event.host for event in events})),
+        device_ids=tuple(sorted({event.device_id for event in events})),
+        local_ranks=tuple(sorted({event.local_rank for event in events})),
+        world_sizes=tuple(sorted({event.world_size for event in events})),
     )
+
+
+def describe_placement(group: ComparisonGroup, *, max_values: int = 8) -> str:
+    """Return a one-line summary of where a side's events ran.
+
+    Each placement field lists its distinct values, up to ``max_values`` of
+    them and then how many more there are.
+    """
+    parts = []
+    for name, values in group.placement().items():
+        shown = ", ".join(str(value) for value in values[:max_values])
+        extra = len(values) - max_values
+        parts.append(
+            f"{name} {shown or '-'}" + (f" (+{extra} more)" if extra > 0 else "")
+        )
+    return "; ".join(parts)
 
 
 def compare_events(
@@ -492,6 +991,8 @@ def compare_events(
     limit: int | None = None,
     criteria: Mapping[str, Any] | None = None,
     warnings: Sequence[str] = (),
+    excluded_fields: Sequence[str] = (),
+    empty_reasons: Mapping[str, str] | None = None,
 ) -> ComparisonResult:
     """Rank the fields whose distributions differ most between two event sets.
 
@@ -509,6 +1010,12 @@ def compare_events(
         limit: Keeps only the highest scoring fields.
         criteria: Echoed back in the result so it can be reproduced.
         warnings: Caller warnings to carry into the result.
+        excluded_fields: Further fields not to compare, beyond those the
+            scope defines; fingerprint scope passes the fields that define
+            the compared issue (see :func:`issue_defining_fields`).
+        empty_reasons: Why a side is empty, keyed ``selection`` or
+            ``baseline``, added to its warning (see
+            :func:`empty_side_reasons`).
 
     Returns:
         The ranked comparison. Either side being empty yields no fields and
@@ -520,8 +1027,11 @@ def compare_events(
     _validate_tuning(
         fields=fields, max_values=max_values, min_events=min_events, limit=limit
     )
-    all_warnings = list(warnings) + _size_warnings(
-        len(selection), len(baseline), min_events
+    excluded = _excluded_fields(scope, excluded_fields)
+    all_warnings = (
+        list(warnings)
+        + _size_warnings(len(selection), len(baseline), min_events, empty_reasons)
+        + _excluded_request_warnings(fields, excluded)
     )
     ranked: list[FieldComparison] = []
     skipped: list[SkippedField] = []
@@ -529,7 +1039,7 @@ def compare_events(
         ranked, skipped = _rank_fields(
             _field_table(selection),
             _field_table(baseline),
-            names=_compared_fields(scope, fields),
+            names=_compared_fields(fields, excluded),
             max_values=max_values,
             min_events=min_events,
         )
@@ -541,6 +1051,7 @@ def compare_events(
         skipped=skipped,
         criteria=dict(criteria or {}),
         warnings=all_warnings,
+        excluded_fields=excluded,
     )
 
 
@@ -565,11 +1076,18 @@ def _validate_tuning(
         raise ValueError("limit must be >= 0")
 
 
-def _size_warnings(selected: int, baseline: int, min_events: int) -> list[str]:
+def _size_warnings(
+    selected: int,
+    baseline: int,
+    min_events: int,
+    empty_reasons: Mapping[str, str] | None,
+) -> list[str]:
     warnings: list[str] = []
     for side, count in (("selection", selected), ("baseline", baseline)):
+        reason = (empty_reasons or {}).get(side)
         if count == 0:
-            warnings.append(f"{side} has no events; nothing to compare")
+            detail = f" ({reason})" if reason else ""
+            warnings.append(f"{side} has no events{detail}; nothing to compare")
         elif count < min_events:
             warnings.append(
                 f"{side} has {count} events, fewer than min_events={min_events}; "
@@ -578,10 +1096,72 @@ def _size_warnings(selected: int, baseline: int, min_events: int) -> list[str]:
     return warnings
 
 
-def _compared_fields(scope: ComparisonScope, fields: Sequence[str]) -> list[str]:
+def issue_defining_fields(
+    kind: str, dimensions: Mapping[str, Any], *, event_hits: bool = False
+) -> tuple[str, ...]:
+    """Return the eligible fields a grouped issue's fingerprint determines.
+
+    Every hit of an issue shares its kind and fingerprint dimensions, so the
+    fields they fix separate the issue's events from their neighbors by
+    definition. A collector-degradation issue also lists the counters its
+    collector reported as partial; those, and the derived fields computed
+    from them, are missing on its events by definition.
+
+    Args:
+        kind: The issue kind, such as ``alert`` or ``oom``.
+        dimensions: The fingerprint dimensions of the issue.
+        event_hits: Whether every hit of the issue is a telemetry event
+            itself rather than a flight-recorder bundle. An OOM issue found
+            only from OOM error events then also fixes the fields in
+            :data:`ISSUE_EVENT_HIT_FIELDS`. One bundle hit is enough to keep
+            them: the bundle's events are the ordinary samples before its
+            dump, where those fields still vary.
+
+    Returns:
+        The fields to leave out, in eligible-field order.
+    """
+    defined = set(ISSUE_KIND_FIELDS.get(kind, ()))
+    if event_hits:
+        defined.update(ISSUE_EVENT_HIT_FIELDS.get(kind, ()))
+    for dimension, names in ISSUE_DIMENSION_FIELDS.get(kind, {}).items():
+        if dimension in dimensions:
+            defined.update(names)
+    if kind == "collector_degradation":
+        defined.update(_partial_counter_fields(dimensions.get("partial_fields")))
+    return tuple(name for name in ELIGIBLE_FIELDS if name in defined)
+
+
+def _partial_counter_fields(partial: object) -> set[str]:
+    if not isinstance(partial, (list, tuple)):
+        return set()
+    counters = {str(name) for name in partial}
+    derived = {
+        name
+        for name, groups in _DERIVED_FIELD_INPUTS.items()
+        if any(counters.issuperset(group) for group in groups)
+    }
+    return counters.intersection(ELIGIBLE_FIELDS) | derived
+
+
+def _excluded_fields(scope: ComparisonScope, extra: Sequence[str]) -> tuple[str, ...]:
+    excluded = set(SCOPE_DEFINING_FIELDS[scope]) | set(extra)
+    return tuple(name for name in ELIGIBLE_FIELDS if name in excluded)
+
+
+def _excluded_request_warnings(
+    fields: Sequence[str], excluded: Sequence[str]
+) -> list[str]:
+    left_out = [name for name in ELIGIBLE_FIELDS if name in fields and name in excluded]
+    if not left_out:
+        return []
+    return [
+        f"not compared because the selection is defined by it: {', '.join(left_out)}"
+    ]
+
+
+def _compared_fields(fields: Sequence[str], excluded: Sequence[str]) -> list[str]:
     requested = set(fields) if fields else set(ELIGIBLE_FIELDS)
-    excluded = set(SCOPE_DEFINING_FIELDS[scope])
-    return [name for name in ELIGIBLE_FIELDS if name in requested - excluded]
+    return [name for name in ELIGIBLE_FIELDS if name in requested - set(excluded)]
 
 
 def _field_table(events: Sequence[TelemetryEvent]) -> dict[str, list[object]]:
@@ -719,6 +1299,7 @@ def _numeric_comparison(
         field=name,
         kind="numeric",
         score=max(statistic, missing_delta),
+        statistic=statistic,
         **support,
         selection_median=_percentile(selected, 50),
         baseline_median=_percentile(reference, 50),
@@ -788,8 +1369,13 @@ __all__ = [
     "DEFAULT_MIN_EVENTS",
     "DEFAULT_NEIGHBOR_WINDOW_NS",
     "ELIGIBLE_FIELDS",
+    "ISSUE_DIMENSION_FIELDS",
+    "ISSUE_EVENT_HIT_FIELDS",
+    "ISSUE_KIND_FIELDS",
     "MISSING_VALUE",
     "NUMERIC_FIELDS",
+    "PLACEMENT_FIELDS",
+    "SCOPE_ARGUMENTS",
     "SCOPE_DEFINING_FIELDS",
     "TOP_VALUE_COUNT",
     "ComparisonFilter",
@@ -799,11 +1385,17 @@ __all__ = [
     "Confidence",
     "FieldComparison",
     "FieldKind",
+    "FingerprintSplit",
+    "IssueHit",
     "SkippedField",
     "ValueShare",
     "compare_events",
     "describe_difference",
     "describe_events",
+    "describe_placement",
+    "empty_side_reasons",
+    "fingerprint_empty_reasons",
+    "issue_defining_fields",
     "ks_statistic",
     "split_events",
     "split_fingerprint_events",

@@ -85,9 +85,12 @@ def _write_oom_bundle(
     session_id: str,
     session_status: str | None = SESSION_STATUS_INTERRUPTED,
     created_at_utc: str = "2026-05-12T00:00:00Z",
+    events: list[dict[str, Any]] | None = None,
 ) -> Path:
     bundle = root / "oom_dump_20260512T000000Z_123_cuda_1"
     bundle.mkdir(parents=True)
+    if events is not None:
+        (bundle / "events.json").write_text(json.dumps(events), encoding="utf-8")
     manifest = {
         "schema_version": 2,
         "bundle_name": bundle.name,
@@ -1771,7 +1774,6 @@ def test_compare_rank_scope_reads_sink_events(tmp_path: Path) -> None:
         "scope": "rank",
         "session_id": "session-a",
         "rank": 1,
-        "window_ns": query_api.ComparisonFilter(scope="rank", rank=0).window_ns,
         "max_values": 50,
         "min_events": 30,
     }
@@ -1860,9 +1862,520 @@ def test_compare_fingerprint_scope_uses_neighboring_events(tmp_path: Path) -> No
     assert result.selection.event_count == 1
     assert result.baseline.event_count == 5
     assert result.baseline.end_ns == 4
-    scores = {row.field: row.score for row in result.fields}
-    assert scores["event_type"] == scores["is_alert"] == pytest.approx(1.0)
+    compared = {row.field for row in result.fields} | {
+        row.field for row in result.skipped
+    }
+    defining = {"event_type", "is_alert", "severity", "context"}
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    assert set(result.as_dict()["excluded_fields"]) == set(result.excluded_fields)
     assert all(row.confidence == "low" for row in result.fields)
+
+
+def test_compare_collector_issue_leaves_out_its_defining_fields(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            reserved=900,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    compared = {row.field for row in result.fields}
+    defining = {
+        "collector_health_status",
+        "device_used_bytes",
+        "hidden_gap_bytes",
+        "backend",
+        "collector",
+    }
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not defining & compared
+    assert defining <= set(result.excluded_fields)
+    reserved = next(
+        row for row in result.fields if row.field == "allocator_reserved_bytes"
+    )
+    assert reserved.score == result.fields[0].score == pytest.approx(1.0)
+
+
+def test_compare_collector_issue_ranks_utilization_when_one_counter_is_partial(
+    tmp_path: Path,
+) -> None:
+    # The degraded collector drops device_used_bytes, but utilization_ratio
+    # is read from allocated bytes, which it still reports.
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    for index in range(40):
+        record = _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            allocated=600,
+            reserved=700,
+            metadata={
+                "backend": "cuda",
+                "collector_health_status": "degraded",
+                "collector_partial_fields": ["device_used_bytes"],
+            },
+        )
+        # Schema 4 lets a collector leave a counter it could not read empty.
+        record.update(schema_version=4, device_used_bytes=None)
+        records.append(record)
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="collector_degradation"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert "utilization_ratio" not in result.excluded_fields
+    utilization = next(row for row in result.fields if row.field == "utilization_ratio")
+    assert utilization.selection_missing_ratio == 0.0
+    assert (utilization.selection_median, utilization.baseline_median) == (0.6, 0.1)
+    assert utilization.score == pytest.approx(1.0)
+
+
+_BUNDLE_CREATED_NS = int(datetime(2026, 5, 12, tzinfo=timezone.utc).timestamp()) * (
+    1_000_000_000
+)
+
+
+def _oom_bundle_issue_comparison(
+    tmp_path: Path,
+    records: list[dict[str, Any]],
+    bundle_events: list[dict[str, Any]] | None = None,
+) -> Any:
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom", events=bundle_events)
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert [link.source_kind for link in issue.evidence] == ["oom_bundle"]
+    return store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+
+def _seconds_before_bundle(count: int, *, rank: int = 0) -> list[dict[str, Any]]:
+    return [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - (count - 1 - index) * 1_000_000_000,
+            rank=rank,
+        )
+        for index in range(count)
+    ]
+
+
+def test_compare_oom_bundle_issue_selects_the_span_before_the_dump(
+    tmp_path: Path,
+) -> None:
+    records = _seconds_before_bundle(120)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert result.selection.event_count == 61
+    assert result.selection.end_ns == _BUNDLE_CREATED_NS
+    assert result.selection.start_ns == _BUNDLE_CREATED_NS - 60 * 1_000_000_000
+    assert result.baseline.event_count == 59
+    assert not any("issue hits" in warning for warning in result.warnings)
+
+
+def test_compare_oom_bundle_issue_prefers_the_events_it_captured(
+    tmp_path: Path,
+) -> None:
+    records = _seconds_before_bundle(120)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records, records[-5:-2])
+
+    assert result.selection.event_count == 3
+    assert result.selection.end_ns == records[-3]["timestamp_ns"]
+    assert result.baseline.event_count == 62
+
+
+def test_compare_oom_bundle_issue_says_why_the_baseline_is_empty(
+    tmp_path: Path,
+) -> None:
+    # Every event of the session lies in the 60 s before the dump, so the
+    # span takes them all; a 10 s window leaves the earlier ones to compare.
+    records = _seconds_before_bundle(60)
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (60, 0)
+    assert (
+        "baseline has no events (the span before an OOM bundle took every "
+        "event near it (window_ns=60000000000); a --window-ns shorter than "
+        "the events before the dump leaves the earlier ones as the "
+        "baseline); nothing to compare"
+    ) in result.warnings
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    narrow = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=10_000_000_000,
+        )
+    )
+    assert (narrow.selection.event_count, narrow.baseline.event_count) == (11, 10)
+
+
+def _compare_oom_issue(root: Path, window_ns: int | None = None) -> Any:
+    store = query_api.open([root])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    return store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=window_ns,
+        )
+    )
+
+
+def test_compare_oom_bundle_issue_needs_a_window_shorter_than_its_events(
+    tmp_path: Path,
+) -> None:
+    # The session's events cover only the last 4 s before the dump. A
+    # smaller window that still spans them all selects them all again; only
+    # a window shorter than those 4 s leaves earlier events as the baseline.
+    _write_json_events(tmp_path / "track.json", _seconds_before_bundle(5))
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+
+    smaller = _compare_oom_issue(tmp_path, window_ns=10_000_000_000)
+    shorter = _compare_oom_issue(tmp_path, window_ns=2_000_000_000)
+
+    assert (smaller.selection.event_count, smaller.baseline.event_count) == (5, 0)
+    assert any(
+        "a --window-ns shorter than the events before the dump" in warning
+        for warning in smaller.warnings
+    )
+    assert (shorter.selection.event_count, shorter.baseline.event_count) == (3, 2)
+
+
+def test_compare_oom_issue_blames_the_span_when_another_hit_matched_nothing(
+    tmp_path: Path,
+) -> None:
+    # A second bundle's session has no telemetry, so its hit selects
+    # nothing. The events that were selected all came from the first
+    # bundle's span, so the span is still why nothing is left.
+    _write_json_events(tmp_path / "track.json", _seconds_before_bundle(60))
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+    _write_oom_bundle(tmp_path / "gone", session_id="session-gone")
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert len(issue.evidence) == 2
+
+    result = _compare_oom_issue(tmp_path)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (60, 0)
+    assert "1 of 2 issue hits matched no telemetry event" in result.warnings
+    assert any(
+        "the span before an OOM bundle took every event near it" in warning
+        for warning in result.warnings
+    )
+
+
+def test_compare_oom_issue_blames_the_span_only_when_it_took_every_event(
+    tmp_path: Path,
+) -> None:
+    # The bundle's span takes every event of its session, but the issue also
+    # has an OOM error event in another session whose only other event is
+    # hours away. The span did not take that event's neighbors; it has none.
+    records = _seconds_before_bundle(60)
+    records += [
+        _event_record(
+            session_id="session-b",
+            timestamp_ns=_BUNDLE_CREATED_NS - 5_000 * 1_000_000_000,
+            event_type="error",
+            context="OOM detected (message_pattern:out of memory)",
+            metadata={"backend": "cuda", "oom_reason": "message_pattern:out of memory"},
+        ),
+        _event_record(
+            session_id="session-b",
+            timestamp_ns=_BUNDLE_CREATED_NS - 9_000 * 1_000_000_000,
+        ),
+    ]
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+
+    result = _compare_oom_issue(tmp_path)
+
+    assert (result.selection.event_count, result.baseline.event_count) == (61, 0)
+    assert (
+        "baseline has no events (no other event of the issue's sessions lies "
+        "within window_ns=60000000000 of its events); nothing to compare"
+    ) in result.warnings
+    assert not any("span" in warning for warning in result.warnings)
+
+
+def test_compare_fingerprint_scope_honors_job_id(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=10)
+    for record in records[5:]:
+        record["job_id"] = "job-b"
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=20,
+            event_type="warning",
+            context="High fragmentation: 40.0%",
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="alert"))[0]
+
+    def compare(job_id: str | None) -> Any:
+        return store.compare(
+            query_api.ComparisonFilter(
+                scope="fingerprint",
+                fingerprint_id=issue.fingerprint.fingerprint_id,
+                window_ns=100,
+                job_id=job_id,
+            )
+        )
+
+    assert compare(None).baseline.event_count == 10
+    assert compare("job-a").baseline.event_count == 5
+    assert compare("job-a").baseline.end_ns == 4
+    assert compare("job-b").selection.event_count == 0
+
+
+def test_compare_event_issue_says_when_nothing_lies_near_it(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=5)
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=1_000,
+            event_type="warning",
+            context="High fragmentation: 40.0%",
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="alert"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=100,
+        )
+    )
+
+    assert (result.selection.event_count, result.baseline.event_count) == (1, 0)
+    assert (
+        "baseline has no events (no other event of the issue's sessions lies "
+        "within window_ns=100 of its events); nothing to compare"
+    ) in result.warnings
+
+
+def test_compare_oom_bundle_issue_skips_captured_events_of_other_sessions(
+    tmp_path: Path,
+) -> None:
+    # A bundle may hold events of other sessions; only those of its own
+    # session name the issue's events, even where the timestamps coincide.
+    records = _seconds_before_bundle(120)
+    other = dict(records[20], session_id="session-other")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records, [other, *records[-3:]])
+
+    assert result.selection.event_count == 3
+    assert result.selection.start_ns == records[-3]["timestamp_ns"]
+
+
+def test_compare_oom_bundle_issue_reaches_from_the_events_in_telemetry(
+    tmp_path: Path,
+) -> None:
+    # The bundle kept the last 100 s, but the telemetry stops 50 s before the
+    # dump and resumes 5 s after it. The baseline reaches 60 s around the
+    # events actually selected, not around the ones the telemetry lacks.
+    records = _seconds_before_bundle(120)
+    after = [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS + seconds * 1_000_000_000,
+        )
+        for seconds in range(5, 21)
+    ]
+
+    result = _oom_bundle_issue_comparison(
+        tmp_path, records[:-50] + after, records[-100:]
+    )
+
+    assert result.selection.event_count == 50
+    assert result.selection.end_ns == records[-51]["timestamp_ns"]
+    assert result.baseline.event_count == 26
+    assert result.baseline.end_ns == _BUNDLE_CREATED_NS + 10 * 1_000_000_000
+
+
+def test_compare_oom_bundle_issue_without_nearby_telemetry_warns(
+    tmp_path: Path,
+) -> None:
+    records = [
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - 3_600_000_000_000 + index,
+        )
+        for index in range(40)
+    ]
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert result.selection.event_count == 0
+    assert "1 of 1 issue hits matched no telemetry event" in result.warnings
+
+
+def test_compare_oom_event_issue_keeps_exact_matches(tmp_path: Path) -> None:
+    path = tmp_path / "track.json"
+    records = [
+        _event_record(session_id="session-a", timestamp_ns=1_000 + 2 * index)
+        for index in range(40)
+    ]
+    records.append(
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=1_041,
+            event_type="error",
+            metadata={"backend": "cuda", "oom_reason": "torch.cuda.OutOfMemoryError"},
+        )
+    )
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint",
+            fingerprint_id=issue.fingerprint.fingerprint_id,
+            window_ns=10,
+        )
+    )
+
+    assert result.selection.event_count == 1
+    assert result.selection.start_ns == 1_041
+    assert result.baseline.event_count == 10
+    assert not any("issue hits" in warning for warning in result.warnings)
+
+
+_OOM_EVENT_FIELDS = {"event_type", "is_alert", "severity", "context"}
+
+
+def _compared(result: Any) -> set[str]:
+    return {row.field for row in result.fields} | {row.field for row in result.skipped}
+
+
+def test_compare_oom_event_issue_leaves_out_what_its_error_events_share(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "track.json"
+    records = _comparison_records("session-a", count=40)
+    records += [
+        _event_record(
+            session_id="session-a",
+            timestamp_ns=100 + index,
+            event_type="error",
+            context="CUDA out of memory. Tried to allocate 2.00 GiB",
+            metadata={"backend": "cuda", "oom_reason": "torch.cuda.OutOfMemoryError"},
+        )
+        for index in range(40)
+    ]
+    _write_json_events(path, records)
+    store = query_api.open([path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert {link.source_kind for link in issue.evidence} == {"telemetry_json"}
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert result.selection.event_count == result.baseline.event_count == 40
+    assert not _OOM_EVENT_FIELDS & _compared(result)
+    assert _OOM_EVENT_FIELDS <= set(result.excluded_fields)
+
+
+def test_compare_oom_bundle_issue_still_compares_the_event_fields(
+    tmp_path: Path,
+) -> None:
+    # Bundle hits are the ordinary samples before the dump, so their event
+    # type, alert flag, severity and message can differ from the baseline.
+    records = _seconds_before_bundle(120)
+    for record in records[-30:]:
+        record.update(event_type="warning", context="High fragmentation: 40.0%")
+
+    result = _oom_bundle_issue_comparison(tmp_path, records)
+
+    assert not _OOM_EVENT_FIELDS & set(result.excluded_fields)
+    ranked = {row.field: row.score for row in result.fields}
+    assert _OOM_EVENT_FIELDS <= set(ranked)
+    assert ranked["event_type"] > 0
+
+
+def test_compare_oom_issue_with_a_bundle_and_its_error_event_keeps_event_fields(
+    tmp_path: Path,
+) -> None:
+    # The tracker writes an OOM error event with the reason and backend of
+    # the bundle it dumps, so both are hits of one issue. The selection is
+    # still mostly the bundle's ordinary samples, whose warnings before the
+    # dump are a real difference from the baseline.
+    records = _seconds_before_bundle(120)
+    for record in records[-30:]:
+        record.update(event_type="warning", context="High fragmentation: 40.0%")
+    records.append(
+        _event_record(
+            session_id="session-oom",
+            timestamp_ns=_BUNDLE_CREATED_NS - 500_000_000,
+            event_type="error",
+            context="OOM detected (message_pattern:out of memory)",
+            metadata={"backend": "cuda", "oom_reason": "message_pattern:out of memory"},
+        )
+    )
+    _write_json_events(tmp_path / "track.json", records)
+    _write_oom_bundle(tmp_path, session_id="session-oom")
+    store = query_api.open([tmp_path])
+    issue = store.list_issues(query_api.IssueFilter(kind="oom"))[0]
+    assert len(issue.evidence) == 2
+    assert {link.source_kind for link in issue.evidence} == {
+        "oom_bundle",
+        "telemetry_json",
+    }
+
+    result = store.compare(
+        query_api.ComparisonFilter(
+            scope="fingerprint", fingerprint_id=issue.fingerprint.fingerprint_id
+        )
+    )
+
+    assert not _OOM_EVENT_FIELDS & set(result.excluded_fields)
+    ranked = {row.field: row.score for row in result.fields}
+    assert _OOM_EVENT_FIELDS <= set(ranked)
+    assert ranked["event_type"] > 0
 
 
 def test_compare_unknown_fingerprint_warns_without_fields(tmp_path: Path) -> None:
