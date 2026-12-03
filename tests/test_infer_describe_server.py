@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -80,8 +81,14 @@ def _describe(proc: Path, **options: Any) -> dict[str, Any]:
     )
 
 
+def _set_uids(proc: Path, pid: int, *uids: int) -> None:
+    status = proc / str(pid) / "status"
+    uid_line = "Uid:\t" + "\t".join(map(str, uids)) + "\n"
+    status.write_text(status.read_text() + uid_line)
+
+
 def test_a_description_covers_the_server_tree_and_its_gpus(proc: Path) -> None:
-    document = _describe(proc)
+    document = _describe(proc, python="/usr/bin/python3")
 
     assert (document["format"], document["version"]) == (DESCRIPTION_FORMAT, 1)
     server = document["server"]
@@ -114,7 +121,9 @@ def test_a_failed_python_probe_keeps_its_exit_code_not_its_output(proc: Path) ->
 
     gpus = _Gpus()
     document = describe_server(
-        DescribeOptions(pid=100, proc=proc), gpu_reader=lambda: gpus, run=failing
+        DescribeOptions(pid=100, proc=proc, python="/usr/bin/python3"),
+        gpu_reader=lambda: gpus,
+        run=failing,
     )
     assert document["runtime"]["unavailable"] == "exit 1"
     assert SECRET not in json.dumps(document)
@@ -162,8 +171,13 @@ def test_a_process_that_is_not_the_api_server_is_described_with_an_issue(
     assert any("environment could not be read" in issue for issue in document["issues"])
 
 
-def test_without_gpus_or_python_those_parts_are_null(proc: Path) -> None:
-    document = _describe(proc, no_gpu=True, python="none")
+def test_the_default_does_not_run_a_python_probe(proc: Path) -> None:
+    def unexpected(_arguments: list[str], **_kwargs: Any) -> Any:
+        raise AssertionError("the default must not start a subprocess")
+
+    document = describe_server(
+        DescribeOptions(pid=100, proc=proc, no_gpu=True), run=unexpected
+    )
     assert document["gpus"] is None
     assert document["nvidia_smi"] is None
     assert document["runtime"] is None
@@ -179,13 +193,16 @@ def test_auto_finds_a_bare_python_on_the_servers_own_path(tmp_path: Path) -> Non
     proc = tmp_path / "proc"
     module = ("python", "-m", "vllm.entrypoints.openai.api_server", "--model", "m")
     fake_process(proc, 7, cmdline=module, environ={"PATH": f"{venv}:/usr/bin"})
+    _set_uids(proc, 7, *([os.geteuid()] * 4))
     asked: list[str] = []
 
     def run(arguments: list[str], **kwargs: Any) -> Any:
         asked.append(arguments[0])
         return _run(arguments, **kwargs)
 
-    document = describe_server(DescribeOptions(pid=7, proc=proc, no_gpu=True), run=run)
+    document = describe_server(
+        DescribeOptions(pid=7, proc=proc, no_gpu=True, python="auto"), run=run
+    )
     assert document["runtime"]["interpreter"] == str(venv / "python")
     assert asked == [str(venv / "python")]
 
@@ -194,15 +211,64 @@ def test_auto_runs_nothing_it_cannot_find_on_the_servers_path(tmp_path: Path) ->
     proc = tmp_path / "proc"
     module = ("python", "-m", "vllm.entrypoints.openai.api_server")
     fake_process(proc, 8, cmdline=module, environ={"PATH": str(tmp_path / "none")})
-    document = describe_server(DescribeOptions(pid=8, proc=proc, no_gpu=True), run=_run)
+    _set_uids(proc, 8, *([os.geteuid()] * 4))
+    document = describe_server(
+        DescribeOptions(pid=8, proc=proc, no_gpu=True, python="auto"), run=_run
+    )
     assert document["runtime"] is None
 
 
 def test_a_retitled_root_shows_no_interpreter(tmp_path: Path) -> None:
     proc = tmp_path / "proc"
     fake_process(proc, 5, comm="VLLM::EngineCor", cmdline=("VLLM::EngineCore",))
-    document = describe_server(DescribeOptions(pid=5, proc=proc, no_gpu=True), run=_run)
+    _set_uids(proc, 5, *([os.geteuid()] * 4))
+    document = describe_server(
+        DescribeOptions(pid=5, proc=proc, no_gpu=True, python="auto"), run=_run
+    )
     assert document["runtime"] is None
+
+
+def test_auto_refuses_another_users_target_before_running_it(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    fake_process(proc, 6, cmdline=("/tmp/python-owned-by-target",))
+    other_uid = 1 if os.geteuid() == 0 else 0
+    _set_uids(proc, 6, *([other_uid] * 4))
+    asked: list[list[str]] = []
+
+    def run(arguments: list[str], **_kwargs: Any) -> Any:
+        asked.append(arguments)
+        return _run(arguments)
+
+    with pytest.raises(InferUsageError, match="do not all match"):
+        describe_server(
+            DescribeOptions(pid=6, proc=proc, no_gpu=True, python="auto"), run=run
+        )
+    assert asked == []
+
+
+def test_auto_refuses_a_target_whose_owner_cannot_be_verified(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    fake_process(proc, 9, cmdline=("/tmp/python-without-owner",))
+
+    with pytest.raises(InferUsageError, match="cannot verify the owner"):
+        describe_server(
+            DescribeOptions(pid=9, proc=proc, no_gpu=True, python="auto"), run=_run
+        )
+
+
+def test_an_explicit_interpreter_remains_operator_selected(tmp_path: Path) -> None:
+    proc = tmp_path / "proc"
+    fake_process(proc, 10, cmdline=("/tmp/target-python",))
+    other_uid = 1 if os.geteuid() == 0 else 0
+    _set_uids(proc, 10, *([other_uid] * 4))
+
+    document = describe_server(
+        DescribeOptions(
+            pid=10, proc=proc, no_gpu=True, python="/opt/trusted/bin/python"
+        ),
+        run=_run,
+    )
+    assert document["runtime"]["interpreter"] == "/opt/trusted/bin/python"
 
 
 def test_a_missing_process_is_a_usage_error(tmp_path: Path) -> None:
@@ -245,7 +311,7 @@ def test_the_cli_writes_the_description(
         assert (options.pid, options.hash_weights, options.python) == (
             100,
             True,
-            "auto",
+            "none",
         )
         return _describe(proc)
 
