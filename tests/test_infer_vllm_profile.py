@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import signal
 import socket
@@ -140,6 +141,18 @@ class _FakeVllmHandler(BaseHTTPRequestHandler):
         return None
 
 
+class _TestHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
+def _send_sigint_to_main(main_ident: int | None) -> None:
+    """Deliver SIGINT to the main thread, as a terminal's Ctrl+C does."""
+    if hasattr(signal, "pthread_kill") and main_ident is not None:
+        signal.pthread_kill(main_ident, signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 @contextlib.contextmanager
 def _fake_vllm(
     *,
@@ -157,7 +170,7 @@ def _fake_vllm(
     _FakeVllmHandler.metrics_release = threading.Event()
     _FakeVllmHandler.metrics_gets = 0
     _FakeVllmHandler.profile_calls = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeVllmHandler)
+    server = _TestHTTPServer(("127.0.0.1", 0), _FakeVllmHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -206,7 +219,7 @@ def _answering(answer: bytes) -> Iterator[str]:
 @contextlib.contextmanager
 def _serving(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
     """One handler class on a loopback port; yields its origin."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = _TestHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -808,7 +821,9 @@ class TestProfileScrapes:
         output = tmp_path / "infer.jsonl"
         with _fake_vllm(metrics_hang_after=1) as origin:
             profiler = InferenceProfiler(_hung_scrape_config(origin, output))
-            timer = threading.Timer(0.6, signal.raise_signal, (signal.SIGINT,))
+            timer = threading.Timer(
+                0.6, _send_sigint_to_main, (threading.main_thread().ident,)
+            )
             started = time.perf_counter()
             timer.start()
             try:
@@ -847,7 +862,9 @@ class TestProfileScrapes:
                 ),
             )
             profiler = InferenceProfiler(config)
-            timer = threading.Timer(0.8, signal.raise_signal, (signal.SIGINT,))
+            timer = threading.Timer(
+                0.8, _send_sigint_to_main, (threading.main_thread().ident,)
+            )
             started = time.perf_counter()
             timer.start()
             try:

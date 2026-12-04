@@ -140,9 +140,13 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+class _TestHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 @contextlib.contextmanager
 def _fake_server() -> Iterator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
+    server = _TestHTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
