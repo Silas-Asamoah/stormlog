@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 import stormlog.device_collectors as collectors
@@ -301,3 +302,139 @@ def test_cuda_collector_reports_core_failures_without_sample(
 
     with pytest.raises(RuntimeError, match="allocated unavailable"):
         collector.sample()
+
+
+def test_cuda_device_used_is_the_whole_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Device used is total minus free on the whole device, not this allocator's."""
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="cuda", index=1),
+    )
+    monkeypatch.setattr(
+        collectors.torch.cuda, "memory_allocated", lambda _device: 1_000
+    )
+    monkeypatch.setattr(collectors.torch.cuda, "memory_reserved", lambda _device: 2_000)
+    monkeypatch.setattr(
+        collectors.torch.cuda,
+        "mem_get_info",
+        lambda device_idx: (2_500, 10_000),
+    )
+    monkeypatch.setattr(
+        collectors.torch.cuda,
+        "memory_stats",
+        lambda _device: {
+            "active_bytes.all.current": 800,
+            "inactive_split_bytes.all.current": 100,
+        },
+    )
+
+    monkeypatch.setattr(
+        collectors.torch.cuda,
+        "get_device_properties",
+        lambda dev: SimpleNamespace(total_memory=10_000),
+    )
+    collector = collectors.CudaDeviceCollector("cuda:1")
+    result = collector.sample_with_diagnostics()
+
+    assert result.sample is not None
+    assert result.sample.allocated_bytes == 1_000
+    assert result.sample.reserved_bytes == 2_000
+    # Another process holds 5_500 bytes of the GPU: the device's used memory
+    # is 7_500, not this allocator's 2_000.
+    assert result.sample.total_bytes == 10_000
+    assert result.sample.free_bytes == 2_500
+    assert result.sample.used_bytes == 7_500
+    collectors.validate_device_memory_sample(
+        result.sample, collector.capabilities(), partial_fields=result.partial_fields
+    )
+
+
+def test_mps_total_is_physical_memory_when_use_exceeds_the_recommendation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MPS use above recommended_max_memory, a soft limit, is still a valid sample."""
+    gib = 1024**3
+    physical_48g = 48 * gib
+    soft_rec_32g = 32 * gib
+    used_38g = 38 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=physical_48g),
+    )
+
+    import torch.mps as torch_mps
+
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "recommended_max_memory", lambda: soft_rec_32g, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    result = collector.sample_with_diagnostics()
+
+    assert result.sample is not None
+    assert result.sample.used_bytes == used_38g
+    assert result.sample.total_bytes == physical_48g
+    assert result.sample.free_bytes == physical_48g - used_38g
+    collectors.validate_device_memory_sample(
+        result.sample, collector.capabilities(), partial_fields=result.partial_fields
+    )
+
+
+def test_mps_total_falls_back_to_physical_memory_without_a_recommendation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PyTorch before 2.3 has no recommended_max_memory; total is physical memory."""
+    gib = 1024**3
+    physical_48g = 48 * gib
+    used_38g = 38 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=physical_48g),
+    )
+
+    import torch.mps as torch_mps
+
+    monkeypatch.delattr(torch_mps, "recommended_max_memory", raising=False)
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_38g, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    capabilities = collector.capabilities()
+    result = collector.sample_with_diagnostics()
+
+    assert capabilities.supports_device_total is True
+    assert capabilities.supports_device_free is True
+    assert result.sample is not None
+    assert result.sample.used_bytes == used_38g
+    assert result.sample.total_bytes == physical_48g
+    assert result.sample.free_bytes == physical_48g - used_38g
+    collectors.validate_device_memory_sample(
+        result.sample, capabilities, partial_fields=result.partial_fields
+    )

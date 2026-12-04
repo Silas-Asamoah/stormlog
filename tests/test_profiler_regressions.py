@@ -303,3 +303,69 @@ def test_profile_function_falls_back_to_the_net_change_without_counters(
     result = GPUMemoryProfiler.profile_function(harness, lambda: None)  # type: ignore[arg-type, unused-ignore]
 
     assert (result.memory_allocated, result.memory_freed) == (0, 0)
+
+
+def test_monitor_ticks_do_not_synchronize_and_read_memory_stats_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A monitoring snapshot neither waits for the device nor reads stats twice.
+
+    The allocator's counters need no device synchronization, so a monitor tick
+    skips it unless asked; one memory_stats() call gives all four counters.
+    """
+    profiler = object.__new__(GPUMemoryProfiler)
+    profiler.device = SimpleNamespace(index=0)
+    profiler.track_cpu_memory = False
+    profiler.collect_stack_traces = False
+    profiler._monitor_synchronize = False
+    profiler.snapshots = deque(maxlen=10)
+
+    sync_calls = 0
+    stats_calls = 0
+
+    def _fake_sync(_device: object) -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+
+    def _fake_stats(_device: object) -> dict[str, int]:
+        nonlocal stats_calls
+        stats_calls += 1
+        return {
+            "allocated_bytes.all.current": 100,
+            "reserved_bytes.all.current": 200,
+            "allocated_bytes.all.peak": 300,
+            "reserved_bytes.all.peak": 400,
+            "active_bytes.all.current": 90,
+            "inactive_split_bytes.all.current": 10,
+        }
+
+    def _fail_redundant(_device: object) -> int:
+        raise AssertionError(
+            "Should read from single memory_stats() call, not separate helpers"
+        )
+
+    monkeypatch.setattr(profiler_module.torch.cuda, "synchronize", _fake_sync)
+    monkeypatch.setattr(profiler_module.torch.cuda, "memory_stats", _fake_stats)
+    monkeypatch.setattr(profiler_module.torch.cuda, "memory_allocated", _fail_redundant)
+    monkeypatch.setattr(profiler_module.torch.cuda, "memory_reserved", _fail_redundant)
+    monkeypatch.setattr(
+        profiler_module.torch.cuda, "max_memory_allocated", _fail_redundant
+    )
+    monkeypatch.setattr(
+        profiler_module.torch.cuda, "max_memory_reserved", _fail_redundant
+    )
+
+    snap = profiler._take_snapshot("monitor")
+    assert sync_calls == 0
+    assert stats_calls == 1
+    assert snap.allocated_memory == 100
+    assert snap.reserved_memory == 200
+    assert snap.max_memory_allocated == 300
+    assert snap.max_memory_reserved == 400
+    assert snap.active_memory == 90
+    assert snap.inactive_memory == 10
+
+    # Opt-in synchronize=True still synchronizes when requested.
+    _ = profiler._take_snapshot("monitor", synchronize=True)
+    assert sync_calls == 1
+    assert stats_calls == 2
