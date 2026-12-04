@@ -161,6 +161,14 @@ On CUDA and ROCm, the hidden gap (`device_used_bytes - allocator_reserved_bytes`
 therefore holds the CUDA context, library workspaces outside the allocator, and
 the memory of any other process on the GPU.
 
+So the analyses that judge the hidden gap by its size measure how far it grows
+above a baseline, not the gap itself: the hidden-gap spike and drift
+classifiers, the gap-ratio breach in the TUI's distributed diagnostics, and
+collective-memory attribution. The baseline is a rank's first sample in which
+the process holds allocator memory, as the CUDA context arrives with the first
+allocation. Memory that another process takes on the GPU during the capture
+still counts as growth.
+
 ## Collector health metadata
 
 Always-on tracker exports annotate collector degradation in `metadata`:
