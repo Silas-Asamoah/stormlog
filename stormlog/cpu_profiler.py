@@ -268,6 +268,10 @@ class CPUMemoryTracker:
         self.events: deque[TrackingEvent] = deque(maxlen=max_events)
         self._events_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        # Held across a session check and the sink write that follows it, and
+        # while the sink is replaced or closed: a sampler that outlives its
+        # session can then never write to a closed sink or to the next one.
+        self._sink_lock = threading.Lock()
         self._session_generation = 0
         self.is_tracking = False
         self._stop_event = threading.Event()
@@ -338,8 +342,18 @@ class CPUMemoryTracker:
         return self._session_summary
 
     def _ensure_telemetry_sink(self) -> None:
-        if self._telemetry_sink is None and self._telemetry_sink_config is not None:
-            self._telemetry_sink = AppendOnlyTelemetrySink(self._telemetry_sink_config)
+        with self._sink_lock:
+            if self._telemetry_sink is None and self._telemetry_sink_config is not None:
+                self._telemetry_sink = AppendOnlyTelemetrySink(
+                    self._telemetry_sink_config
+                )
+
+    def _is_stale(self, session_generation: Optional[int]) -> bool:
+        """Whether a sampler's session has ended; None is the current session."""
+        return (
+            session_generation is not None
+            and session_generation != self._session_generation
+        )
 
     def start_tracking(self) -> None:
         with self._lifecycle_lock:
@@ -418,7 +432,7 @@ class CPUMemoryTracker:
             if generation != self._session_generation:
                 return
             last_rss = current_rss
-            self._flush_telemetry_sink()
+            self._flush_telemetry_sink(session_generation=generation)
 
     def _record_sample(self, current_rss: int, last_rss: int, generation: int) -> None:
         change = current_rss - last_rss
@@ -475,10 +489,7 @@ class CPUMemoryTracker:
         rss: int | None = None,
         session_generation: Optional[int] = None,
     ) -> None:
-        if (
-            session_generation is not None
-            and session_generation != self._session_generation
-        ):
+        if self._is_stale(session_generation):
             return
         if rss is None:
             rss = self._current_rss()
@@ -502,15 +513,12 @@ class CPUMemoryTracker:
             metadata=dict(metadata or {}),
         )
         with self._events_lock:
-            if (
-                session_generation is not None
-                and session_generation != self._session_generation
-            ):
+            if self._is_stale(session_generation):
                 return
             if len(self.events) == self.max_events:
                 self._history_dropped_events += 1
             self.events.append(event)
-        self._append_to_telemetry_sink(event)
+        self._append_to_telemetry_sink(event, session_generation=session_generation)
 
     def enter_phase(
         self, name: str, *, metadata: Optional[Dict[str, Any]] = None
@@ -595,39 +603,50 @@ class CPUMemoryTracker:
             )
         )
 
-    def _append_to_telemetry_sink(self, event: TrackingEvent) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._telemetry_sink.append(self._telemetry_record_from_event(event))
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("append", exc)
+    def _append_to_telemetry_sink(
+        self, event: TrackingEvent, *, session_generation: Optional[int] = None
+    ) -> None:
+        # A closed sink takes a late record as a new session of its own, and
+        # the next session's sink refuses it and is then disabled: the
+        # session check and the write must not be split.
+        with self._sink_lock:
+            if self._telemetry_sink is None or self._is_stale(session_generation):
+                return
+            try:
+                self._telemetry_sink.append(self._telemetry_record_from_event(event))
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("append", exc)
 
-    def _flush_telemetry_sink(self, *, force: bool = False) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._telemetry_sink.flush(force=force)
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("flush", exc)
+    def _flush_telemetry_sink(
+        self, *, force: bool = False, session_generation: Optional[int] = None
+    ) -> None:
+        with self._sink_lock:
+            if self._telemetry_sink is None or self._is_stale(session_generation):
+                return
+            try:
+                self._telemetry_sink.flush(force=force)
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("flush", exc)
 
     def _close_telemetry_sink(self) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._close_sink_with_status(
-                self._telemetry_sink,
-                SESSION_STATUS_COMPLETED,
-            )
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("close", exc)
-        else:
-            self._telemetry_sink = None
+        with self._sink_lock:
+            if self._telemetry_sink is None:
+                return
+            try:
+                self._close_sink_with_status(
+                    self._telemetry_sink,
+                    SESSION_STATUS_COMPLETED,
+                )
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("close", exc)
+            else:
+                self._telemetry_sink = None
 
     def _disable_telemetry_sink(self, operation: str, exc: Exception) -> None:
+        """Close the sink as incomplete after a failure; the caller holds _sink_lock."""
         sink = self._telemetry_sink
         if sink is None:
             return
