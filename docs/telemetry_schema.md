@@ -138,6 +138,29 @@ Unsupported counters remain `null`. A supported counter that is temporarily
 unavailable is also `null`, and its field name appears in
 `collector_partial_fields` with an explanation in collector diagnostics.
 
+### What the device counters cover
+
+`device_used_bytes`, `device_free_bytes`, and `device_total_bytes` describe the
+device, not the allocator, and the device differs by backend:
+
+- CUDA: the whole GPU, the memory of every process on it included. The total
+  leaves out what the driver reserves for itself, which no process can use.
+  The tracker reads these counters from NVML, which needs no CUDA context.
+  Without NVML it asks CUDA (`cudaMemGetInfo`), but only on a GPU where the
+  process already holds a CUDA context: on any other GPU the runtime would
+  create one, which holds a few hundred MB of that GPU until the process exits.
+  Until the process uses the GPU, `device_used_bytes` and `device_free_bytes`
+  are then `null` and marked partial.
+- ROCm: the whole GPU, from HIP (`hipMemGetInfo`), once the process holds a
+  context on it, as for CUDA without NVML.
+- MPS: `device_used_bytes` is the process's Metal driver allocation.
+  `device_total_bytes` is the machine's physical memory, which the GPU shares
+  with the CPU, and `device_free_bytes` is that total minus the process's use.
+
+On CUDA and ROCm, the hidden gap (`device_used_bytes - allocator_reserved_bytes`)
+therefore holds the CUDA context, library workspaces outside the allocator, and
+the memory of any other process on the GPU.
+
 ## Collector health metadata
 
 Always-on tracker exports annotate collector degradation in `metadata`:
