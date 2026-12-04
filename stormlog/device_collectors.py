@@ -12,6 +12,8 @@ from typing import Any, Dict, Mapping, Optional, Union
 import psutil
 import torch
 
+from .nvml_memory import NvmlDeviceMemory, open_device_memory
+
 
 def _detect_physical_unified_memory_bytes() -> Optional[int]:
     """Return physical system/unified memory size in bytes when detectable."""
@@ -337,8 +339,51 @@ def _resolve_device(device: Union[str, int, torch.device, None]) -> torch.device
     return device
 
 
+def _has_cuda_context(device_index: int) -> bool:
+    """Whether this process already holds a CUDA context on the device."""
+    has_primary_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
+    if has_primary_context is None:
+        return False
+    try:
+        return bool(has_primary_context(device_index))
+    except Exception:
+        return False
+
+
+def _open_nvml_device_memory(device_index: int) -> Optional[NvmlDeviceMemory]:
+    """NVML's reader for a CUDA device, found by the UUID CUDA gives it.
+
+    The UUID, not the index, names the device: CUDA_VISIBLE_DEVICES renumbers
+    devices for CUDA but not for NVML.
+    """
+    try:
+        uuid = getattr(torch.cuda.get_device_properties(device_index), "uuid", None)
+    except Exception:
+        return None
+    if uuid is None:
+        return None
+    return open_device_memory(str(uuid))
+
+
+def _mark_partial(
+    partial_fields: list[str],
+    errors: dict[str, str],
+    fields: tuple[str, ...],
+    message: str,
+) -> None:
+    partial_fields.extend(fields)
+    for name in fields:
+        errors[name] = message
+
+
 class CudaDeviceCollector(DeviceMemoryCollector):
-    """Collector for NVIDIA CUDA runtime memory counters."""
+    """Collector for NVIDIA CUDA runtime memory counters.
+
+    Device used, free and total describe the whole device, every process on
+    it included. They come from NVML, which needs no CUDA context, or else
+    from CUDA on a device where this process already holds a context.
+    Sampling never creates a context.
+    """
 
     telemetry_collector = "stormlog.cuda_tracker"
 
@@ -346,6 +391,8 @@ class CudaDeviceCollector(DeviceMemoryCollector):
         self.device = _resolve_device(device)
         if self.device.type != "cuda":
             raise ValueError("CUDA collector requires a CUDA device")
+        self._nvml_opened = False
+        self._nvml_memory: Optional[NvmlDeviceMemory] = None
 
     def name(self) -> str:
         return "cuda"
@@ -375,46 +422,22 @@ class CudaDeviceCollector(DeviceMemoryCollector):
                 core_error=str(exc),
             )
 
-        used = max(allocated, reserved)
-        total: Optional[int] = None
-        free: Optional[int] = None
-        active: Optional[int] = None
-        inactive: Optional[int] = None
         partial_fields: list[str] = []
         errors: dict[str, str] = {}
-
-        mem_info_resolved = False
-        if hasattr(torch.cuda, "mem_get_info"):
-            try:
-                raw_free, raw_total = torch.cuda.mem_get_info(device_index)
-                total = int(raw_total)
-                free = max(int(raw_free), 0)
-                used = max(total - free, 0)
-                mem_info_resolved = True
-            except Exception:
-                mem_info_resolved = False
-
-        if not mem_info_resolved:
-            try:
-                total = int(torch.cuda.get_device_properties(self.device).total_memory)
-                free = max(total - used, 0)
-            except Exception as exc:
-                message = str(exc)
-                partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-                errors["device_total_bytes"] = message
-                errors["device_free_bytes"] = message
-
+        used, free, total = self._device_memory(device_index, partial_fields, errors)
+        active: Optional[int] = None
+        inactive: Optional[int] = None
         try:
             stats = torch.cuda.memory_stats(self.device)
             active = int(stats.get("active_bytes.all.current", 0))
             inactive = int(stats.get("inactive_split_bytes.all.current", 0))
         except Exception as exc:
-            message = str(exc)
-            partial_fields.extend(
-                ["allocator_active_bytes", "allocator_inactive_bytes"]
+            _mark_partial(
+                partial_fields,
+                errors,
+                ("allocator_active_bytes", "allocator_inactive_bytes"),
+                str(exc),
             )
-            errors["allocator_active_bytes"] = message
-            errors["allocator_inactive_bytes"] = message
 
         return DeviceMemorySampleResult(
             sample=DeviceMemorySample(
@@ -430,6 +453,54 @@ class CudaDeviceCollector(DeviceMemoryCollector):
             partial_fields=tuple(dict.fromkeys(partial_fields)),
             errors=errors,
         )
+
+    def _device_memory(
+        self, device_index: int, partial_fields: list[str], errors: dict[str, str]
+    ) -> tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return the device's used, free and total bytes, None where unread."""
+        try:
+            total, free = self._read_device_memory(device_index)
+        except Exception as exc:
+            _mark_partial(
+                partial_fields,
+                errors,
+                ("device_used_bytes", "device_free_bytes"),
+                str(exc),
+            )
+        else:
+            return max(total - free, 0), free, total
+        try:
+            total = int(torch.cuda.get_device_properties(self.device).total_memory)
+        except Exception as exc:
+            _mark_partial(partial_fields, errors, ("device_total_bytes",), str(exc))
+            return None, None, None
+        return None, None, total
+
+    def _read_device_memory(self, device_index: int) -> tuple[int, int]:
+        """Return the device's total and free bytes, or raise.
+
+        CUDA reads them only through a context on the device, and creates one
+        on a device that has none: a few hundred MB of the device's memory,
+        held until the process exits. So without NVML, a device this process
+        has not used yet stays unread.
+        """
+        nvml_memory = self._nvml_device_memory(device_index)
+        if nvml_memory is not None:
+            return nvml_memory.read()
+        if not _has_cuda_context(device_index):
+            raise RuntimeError(
+                f"cuda:{device_index} has no CUDA context in this process yet, "
+                "and reading its memory without NVML would create one"
+            )
+        raw_free, raw_total = torch.cuda.mem_get_info(device_index)
+        total = int(raw_total)
+        return total, min(max(int(raw_free), 0), total)
+
+    def _nvml_device_memory(self, device_index: int) -> Optional[NvmlDeviceMemory]:
+        if not self._nvml_opened:
+            self._nvml_opened = True
+            self._nvml_memory = _open_nvml_device_memory(device_index)
+        return self._nvml_memory
 
     def capabilities(self) -> DeviceMemoryCapabilities:
         return DeviceMemoryCapabilities(
@@ -460,6 +531,10 @@ class ROCmDeviceCollector(CudaDeviceCollector):
 
     def is_available(self) -> bool:
         return _is_rocm_runtime()
+
+    def _nvml_device_memory(self, device_index: int) -> Optional[NvmlDeviceMemory]:
+        # NVML knows only NVIDIA devices; HIP reads an AMD device's memory.
+        return None
 
     def capabilities(self) -> DeviceMemoryCapabilities:
         return DeviceMemoryCapabilities(
