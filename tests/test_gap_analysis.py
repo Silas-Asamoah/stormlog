@@ -368,6 +368,42 @@ class TestFragmentationLike:
 
 
 # ---------------------------------------------------------------------------
+# Scenario 5: a GPU shared with the CUDA context and other processes
+# ---------------------------------------------------------------------------
+
+
+class TestSharedGpu:
+    def test_a_steady_gap_from_other_processes_is_not_flagged(self) -> None:
+        """Other processes hold 6 GiB of the GPU; the gap only jitters above it."""
+        events = []
+        alloc = 2_000_000_000
+        reserved = 2_500_000_000
+        for i in range(30):
+            jitter = 8 * 1024**2 if i == 15 else (i % 2) * 1024**2
+            device_used = reserved + 6 * 1024**3 + jitter
+            events.append(_make_event(i, alloc, reserved, device_used))
+
+        analyzer = MemoryAnalyzer()
+        assert analyzer.analyze_memory_gaps(events) == []
+
+    def test_the_context_arriving_with_the_first_allocation_is_not_drift(
+        self,
+    ) -> None:
+        """Samples before the first allocation are not the gap's baseline."""
+        events = []
+        for i in range(30):
+            if i < 10:
+                events.append(_make_event(i, 0, 0, 1024**3))
+            else:
+                reserved = 2_500_000_000
+                device_used = reserved + 2 * 1024**3 + (i % 2) * 1024**2
+                events.append(_make_event(i, 2_000_000_000, reserved, device_used))
+
+        analyzer = MemoryAnalyzer()
+        assert analyzer.analyze_memory_gaps(events) == []
+
+
+# ---------------------------------------------------------------------------
 # Edge cases
 # ---------------------------------------------------------------------------
 

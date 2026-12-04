@@ -17,7 +17,11 @@ from stormlog.collective_attribution import (
     resolve_collective_attribution_config,
 )
 from stormlog.derived_fields import fragmentation_unavailable_reason
-from stormlog.gap_analysis import analyze_hidden_memory_gaps
+from stormlog.gap_analysis import (
+    analyze_hidden_memory_gaps,
+    from_hidden_gap_baseline,
+    hidden_gap_bytes,
+)
 
 try:
     from stormlog.phases import (
@@ -1586,6 +1590,14 @@ def _nullable_memory_delta(first: int | None, last: int | None) -> int | None:
     return last - first if first is not None and last is not None else None
 
 
+def _phase_path(
+    phase_resolver: PhaseReplayIndex | None, event: TelemetryCompatibleEvent
+) -> str | None:
+    if phase_resolver is None or not hasattr(phase_resolver, "resolve_for_event"):
+        return None
+    return summarize_phase_attribution(phase_resolver.resolve_for_event(event))
+
+
 def _append_alert_candidates(
     rank: int,
     rank_events: Sequence[TelemetryCompatibleEvent],
@@ -1594,12 +1606,7 @@ def _append_alert_candidates(
 ) -> None:
     for event in rank_events:
         if event.event_type in _ALERT_TYPES:
-            phase_path = (
-                summarize_phase_attribution(phase_resolver.resolve_for_event(event))
-                if phase_resolver is not None
-                and hasattr(phase_resolver, "resolve_for_event")
-                else None
-            )
+            phase_path = _phase_path(phase_resolver, event)
             severity = _ALERT_SEVERITY.get(event.event_type, "warning")
             candidates.append(
                 _AnomalyCandidate(
@@ -1619,35 +1626,43 @@ def _append_gap_ratio_candidates(
     candidates: list[_AnomalyCandidate],
     phase_resolver: PhaseReplayIndex | None,
 ) -> int | None:
+    """Flag each sample whose hidden gap grew past the threshold since the baseline.
+
+    The gap's growth above its baseline (see ``from_hidden_gap_baseline``)
+    counts, not the gap: on CUDA and ROCm the gap holds the CUDA context and
+    other processes on the GPU from the start.
+    """
     first_gap_breach_ts: int | None = None
-    for event in rank_samples:
-        if (
-            event.device_total_bytes
-            and event.device_total_bytes > 0
-            and event.device_used_bytes is not None
-            and event.allocator_reserved_bytes is not None
-        ):
-            gap_value = event.device_used_bytes - event.allocator_reserved_bytes
-            gap_ratio = abs(gap_value) / event.device_total_bytes
-            if gap_ratio >= GAP_RATIO_THRESHOLD:
-                if first_gap_breach_ts is None:
-                    first_gap_breach_ts = event.timestamp_ns
-                phase_path = (
-                    summarize_phase_attribution(phase_resolver.resolve_for_event(event))
-                    if phase_resolver is not None
-                    and hasattr(phase_resolver, "resolve_for_event")
-                    else None
-                )
-                candidates.append(
-                    _AnomalyCandidate(
-                        rank=rank,
-                        severity="warning",
-                        timestamp_ns=event.timestamp_ns,
-                        signal="gap_ratio_breach",
-                        details=f"gap ratio {gap_ratio:.1%} exceeded threshold",
-                        phase_path=phase_path,
-                    )
-                )
+    samples = from_hidden_gap_baseline(
+        [
+            event
+            for event in rank_samples
+            if event.device_total_bytes and event.device_total_bytes > 0
+        ]
+    )
+    if not samples:
+        return None
+    baseline = cast(int, hidden_gap_bytes(samples[0]))
+    for event in samples:
+        growth = cast(int, hidden_gap_bytes(event)) - baseline
+        growth_ratio = growth / cast(int, event.device_total_bytes)
+        if growth_ratio < GAP_RATIO_THRESHOLD:
+            continue
+        if first_gap_breach_ts is None:
+            first_gap_breach_ts = event.timestamp_ns
+        candidates.append(
+            _AnomalyCandidate(
+                rank=rank,
+                severity="warning",
+                timestamp_ns=event.timestamp_ns,
+                signal="gap_ratio_breach",
+                details=(
+                    f"hidden gap grew by {growth_ratio:.1%} of device memory, "
+                    "past the threshold"
+                ),
+                phase_path=_phase_path(phase_resolver, event),
+            )
+        )
 
     return first_gap_breach_ts
 

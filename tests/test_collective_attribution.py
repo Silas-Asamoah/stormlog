@@ -525,3 +525,37 @@ def test_collective_attribution_ignores_metadata_key_names_for_markers() -> None
         "marker_collective_token" not in result.reason_codes for result in results
     )
     assert all("weak_marker_signal" in result.reason_codes for result in results)
+
+
+def _shared_gpu_events(spike_bytes: int) -> list[TelemetryEventV2]:
+    """Two ranks on GPUs where other processes hold 1 GiB, with jitter."""
+    events: list[TelemetryEventV2] = []
+    for rank in (0, 1):
+        for sample_index in range(12):
+            reserved = 2_000_000_000
+            used = reserved + 1024**3 + (sample_index % 2) * 1024**2
+            if sample_index == 6:
+                used = reserved + 1024**3 + spike_bytes
+            events.append(
+                _make_event(
+                    timestamp_ns=BASE_NS + sample_index * STEP_NS + rank * 2_000_000,
+                    rank=rank,
+                    world_size=2,
+                    allocator_reserved=reserved,
+                    device_used=used,
+                )
+            )
+    return events
+
+
+def test_collective_attribution_ignores_a_steady_gap_from_other_processes() -> None:
+    # Every sample's gap is past the size thresholds, but it grows by 24 MiB at
+    # most: far under them.
+    assert attribute_collective_memory(_shared_gpu_events(24 * 1024**2)) == []
+
+
+def test_collective_attribution_finds_growth_on_a_shared_gpu() -> None:
+    results = attribute_collective_memory(_shared_gpu_events(1_600_000_000))
+
+    assert len(results) == 2
+    assert {result.rank for result in results} == {0, 1}
