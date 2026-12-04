@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import http.client
 import json
+import os
 import signal
 import socket
 import threading
@@ -1613,6 +1614,14 @@ class _ExportingVllmHandler(BaseHTTPRequestHandler):
         return None
 
 
+def _send_sigint_to_main(main_ident: int | None) -> None:
+    """Deliver SIGINT to the main thread, as a terminal's Ctrl+C does."""
+    if hasattr(signal, "pthread_kill") and main_ident is not None:
+        signal.pthread_kill(main_ident, signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 @contextlib.contextmanager
 def _exporting_vllm(otlp_url: str) -> Iterator[str]:
     _ExportingVllmHandler.otlp_url = otlp_url
@@ -1807,7 +1816,9 @@ class TestProfileReceiver:
             profiler = InferenceProfiler(
                 _receiver_config(origin, output, f"127.0.0.1:{port}", 6.0)
             )
-            timer = threading.Timer(0.8, signal.raise_signal, (signal.SIGINT,))
+            timer = threading.Timer(
+                0.8, _send_sigint_to_main, (threading.main_thread().ident,)
+            )
             started = time.perf_counter()
             timer.start()
             try:
