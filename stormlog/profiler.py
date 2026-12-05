@@ -173,6 +173,7 @@ class GPUMemoryProfiler:
 
         self._monitoring = False
         self._monitor_thread: Optional[threading.Thread] = None
+        self._monitor_synchronize = False
         self._monitor_interval = 0.1  # 100ms
         self._tensor_tracker = TensorTracker() if track_tensors else None
 
@@ -225,22 +226,51 @@ class GPUMemoryProfiler:
 
         return torch.device(f"cuda:{device_index}")
 
-    def _take_snapshot(self, operation: Optional[str] = None) -> MemorySnapshot:
-        """Take a memory snapshot at the current moment."""
-        torch.cuda.synchronize(self.device)
+    def _take_snapshot(
+        self,
+        operation: Optional[str] = None,
+        *,
+        synchronize: Optional[bool] = None,
+    ) -> MemorySnapshot:
+        """Take a memory snapshot at the current moment.
+
+        Continuous monitoring ticks (``operation == "monitor"``) avoid forcing a
+        blocking ``torch.cuda.synchronize()`` barrier by default unless
+        ``synchronize=True`` is explicitly passed or enabled in
+        :meth:`start_monitoring`.
+        """
+        should_sync = (
+            (operation != "monitor")
+            or bool(getattr(self, "_monitor_synchronize", False))
+            if synchronize is None
+            else bool(synchronize)
+        )
+        if should_sync:
+            torch.cuda.synchronize(self.device)
+
+        stats = torch.cuda.memory_stats(self.device)
+
+        def counter(key: str, fallback: Callable[[torch.device], int]) -> int:
+            if key in stats:
+                return int(stats[key])
+            return int(fallback(self.device))
 
         snapshot = MemorySnapshot(
             timestamp=time.time(),
-            allocated_memory=torch.cuda.memory_allocated(self.device),
-            reserved_memory=torch.cuda.memory_reserved(self.device),
-            max_memory_allocated=torch.cuda.max_memory_allocated(self.device),
-            max_memory_reserved=torch.cuda.max_memory_reserved(self.device),
-            active_memory=torch.cuda.memory_stats(self.device).get(
-                "active_bytes.all.current", 0
+            allocated_memory=counter(
+                "allocated_bytes.all.current", torch.cuda.memory_allocated
             ),
-            inactive_memory=torch.cuda.memory_stats(self.device).get(
-                "inactive_split_bytes.all.current", 0
+            reserved_memory=counter(
+                "reserved_bytes.all.current", torch.cuda.memory_reserved
             ),
+            max_memory_allocated=counter(
+                "allocated_bytes.all.peak", torch.cuda.max_memory_allocated
+            ),
+            max_memory_reserved=counter(
+                "reserved_bytes.all.peak", torch.cuda.max_memory_reserved
+            ),
+            active_memory=int(stats.get("active_bytes.all.current", 0)),
+            inactive_memory=int(stats.get("inactive_split_bytes.all.current", 0)),
             cpu_memory=psutil.virtual_memory().used if self.track_cpu_memory else 0,
             device_id=self.device.index,
             operation=operation,
@@ -444,18 +474,23 @@ class GPUMemoryProfiler:
             self.results.append(profile_result)
             self.function_stats[name].append(profile_result)
 
-    def start_monitoring(self, interval: float = 0.1) -> None:
+    def start_monitoring(
+        self, interval: float = 0.1, *, synchronize: bool = False
+    ) -> None:
         """
         Start continuous memory monitoring.
 
         Args:
             interval: Monitoring interval in seconds
+            synchronize: If True, synchronize the CUDA device on every monitoring tick
+                (disabled by default to avoid stalling active GPU streams).
         """
         if self._monitoring:
             return
 
         self._monitoring = True
         self._monitor_interval = interval
+        self._monitor_synchronize = bool(synchronize)
         self._monitor_thread = threading.Thread(target=self._monitor_memory)
         self._monitor_thread.daemon = True
         self._monitor_thread.start()

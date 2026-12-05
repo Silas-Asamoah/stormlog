@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 import numpy as np
 
@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - phase package may land in another slic
         return first or second
 
 
+from .gap_analysis import from_hidden_gap_baseline, hidden_gap_bytes
 from .telemetry import TelemetryEventLike
 
 _COLLECTIVE_TOKENS = (
@@ -289,7 +290,10 @@ def _detect_rank_spikes(
     marker_timestamps: Sequence[int],
     config: CollectiveAttributionConfig,
 ) -> list[_RankSpike]:
-    gap_events = _allocator_gap_events(rank_events)
+    # A gap counts as significant by its growth above the rank's baseline:
+    # on CUDA and ROCm it holds the CUDA context and other processes on the
+    # GPU from the start.
+    gap_events = from_hidden_gap_baseline(_allocator_gap_events(rank_events))
     if len(gap_events) < config.min_samples_per_rank:
         return []
 
@@ -297,18 +301,19 @@ def _detect_rank_spikes(
     if positive_gaps.size < config.min_samples_per_rank:
         return []
 
+    baseline = cast(int, hidden_gap_bytes(gap_events[0]))
     spikes: list[_RankSpike] = []
     for sample_index, event in enumerate(gap_events):
-        if event.device_used_bytes is None or event.allocator_reserved_bytes is None:
-            continue
-        gap_bytes = max(0, event.device_used_bytes - event.allocator_reserved_bytes)
-        gap_ratio = _compute_gap_ratio(event, gap_bytes)
+        gap = cast(int, hidden_gap_bytes(event))
+        growth = max(0, gap - baseline)
         if not _is_significant_gap(
-            gap_bytes=gap_bytes,
-            gap_ratio=gap_ratio,
+            gap_bytes=growth,
+            gap_ratio=_compute_gap_ratio(event, growth),
             config=config,
         ):
             continue
+        gap_bytes = max(0, gap)
+        gap_ratio = _compute_gap_ratio(event, gap_bytes)
 
         robust_zscore = _robust_zscore(positive_gaps, float(gap_bytes))
         if robust_zscore < config.robust_zscore_threshold:
