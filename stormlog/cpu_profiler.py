@@ -343,10 +343,7 @@ class CPUMemoryTracker:
 
     def _ensure_telemetry_sink(self) -> None:
         with self._sink_lock:
-            if (
-                self._telemetry_sink is None
-                and self._telemetry_sink_config is not None
-            ):
+            if self._telemetry_sink is None and self._telemetry_sink_config is not None:
                 self._telemetry_sink = AppendOnlyTelemetrySink(
                     self._telemetry_sink_config
                 )
