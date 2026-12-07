@@ -162,7 +162,7 @@ export function Shell({ route, server, connection, children }) {
             ${status && status !== "ready" && html`<span class=${`index-state is-${status}`}>${status}</span>`}
           </p>`}
           <div class="topbar-actions">
-            ${path && route.view !== "export" &&
+            ${path && status !== "failed" && route.view !== "export" &&
             html`<${Button} variant="primary" icon="export" onClick=${() => navigate("export", carry)}>Export selection</${Button}>`}
           </div>
         </header>

@@ -368,11 +368,11 @@ function Plots({ path, gen, query, filters, selected, spanMs, playheadMs, update
   const distMetric = y.startsWith("client.") ? y : "client.e2e";
   const keep = selected?.requestId || null;
   const pointsParams = { artifact: path, ...filters, y, max_points: 2000, keep };
-  const points = useResource(`points:${gen}:${buildQuery(pointsParams)}`, "artifact/points", pointsParams, { scope: path });
+  const points = useResource(gen ? `points:${gen}:${buildQuery(pointsParams)}` : null, "artifact/points", pointsParams, { scope: path });
   const distFilters = { ...filters };
   delete distFilters.latency;
   const distParams = { artifact: path, ...distFilters, metric: distMetric, bins: 24 };
-  const dist = useResource(`dist:${gen}:${buildQuery(distParams)}`, "artifact/distribution", distParams, { scope: path });
+  const dist = useResource(gen ? `dist:${gen}:${buildQuery(distParams)}` : null, "artifact/distribution", distParams, { scope: path });
   const latency = parseLatency(query.get("latency"));
   const doc = points.data;
   const label = Y_METRICS.find((m) => m.value === y)?.label || y;
@@ -533,7 +533,7 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
   useEffect(() => setCursors([null]), [baseKey]);
   const cursor = cursors[cursors.length - 1];
   const params = { ...base, cursor };
-  const page = useResource(`requests:${baseKey}:${cursor || ""}`, "artifact/requests", params, { scope: path });
+  const page = useResource(gen ? `requests:${baseKey}:${cursor || ""}` : null, "artifact/requests", params, { scope: path });
   const tbody = useRef(null);
 
   useEffect(() => {
