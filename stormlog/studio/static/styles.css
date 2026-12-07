@@ -479,6 +479,14 @@ main {
   font-weight: 600;
 }
 
+/* Disabled primary reads as unavailable, not as a dimmed call to action. */
+.btn-primary:disabled {
+  border-color: var(--line-strong);
+  background: var(--raised);
+  color: var(--text-3);
+  opacity: 1;
+}
+
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -2058,19 +2066,141 @@ select:disabled {
   gap: var(--space-2);
 }
 
-/* ---------- previews ---------- */
+/* ---------- previews ----------
+   Section cards after Unsloth Studio: an icon tile, a title and a purpose
+   line, with a soft emerald wash on the lead card. Previews only: the
+   investigation views keep their dividers. */
 .configure {
-  display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr);
-  gap: var(--space-4);
-  align-items: start;
-}
-
-.config-form,
-.config-side {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.configure > .card:first-child,
+.progress-card {
+  background: linear-gradient(180deg, rgba(0, 229, 153, 0.06), rgba(0, 229, 153, 0) 140px), var(--surface);
+}
+
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-4) 0;
+}
+
+.card-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.card-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.card-icon-info {
+  border-color: var(--info-line);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.card-icon-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.card-icon-neutral {
+  border-color: var(--line-strong);
+  background: var(--raised);
+  color: var(--text-2);
+}
+
+/* Grows to fill the row; when actions do not fit beside it they wrap below. */
+.card-title {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.card-title h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--step-1);
+  font-weight: 600;
+}
+
+.card-title p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: var(--step-0);
+}
+
+.card-badge {
+  padding: 1px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--step--1);
+  font-weight: 500;
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.card-row {
+  display: grid;
+  gap: var(--space-4);
+  align-items: stretch;
+}
+
+.card-row-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.card-row-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+
+.card-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
 }
 
 .form-grid {
@@ -2083,23 +2213,160 @@ select:disabled {
   grid-column: 1 / -1;
 }
 
-.config-side .raw-text {
-  border: 0;
-  border-radius: 0 0 var(--radius) var(--radius);
-  max-height: 300px;
+.advanced {
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-3);
 }
 
-.start-gate {
+.advanced summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.advanced summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced summary svg {
+  transition: transform 150ms var(--ease-out);
+}
+
+.advanced:not([open]) summary svg {
+  transform: rotate(-90deg);
+}
+
+.advanced[open] summary {
+  margin-bottom: var(--space-3);
+}
+
+/* Slider paired with an exact number, as in Unsloth's Max Steps. */
+.slider-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.slider-top {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-3);
-  margin-top: var(--space-3);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--step--1);
 }
 
-.config-side .row-actions {
-  margin-top: var(--space-2);
+.slider-top .slider-number {
+  width: 96px;
+  text-align: right;
+  font-family: var(--mono);
+}
+
+.slider-field input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.run-plan,
+.run-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.run-plan div,
+.run-stats div {
+  min-width: 0;
+}
+
+.run-plan dt,
+.run-stats dt {
+  color: var(--text-3);
+  font-size: var(--step--1);
+}
+
+.run-plan dd,
+.run-stats dd {
+  margin: 2px 0 0;
+  font-size: var(--step-2);
+  font-weight: 600;
+}
+
+.run-stats {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-block {
+  width: 100%;
+  justify-content: center;
+}
+
+.btn-danger {
+  border-color: var(--bad-line);
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.button-row .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  border-color: var(--line-strong);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.quick-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.quick-guide li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  color: var(--text-2);
+}
+
+.step-n {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--raised);
+  color: var(--text);
+  font: 600 var(--step--1) var(--mono);
+}
+
+.card .raw-text {
+  max-height: 300px;
+  margin: 0;
+}
+
+.card .command {
+  margin: 0;
 }
 
 .saved-list {
@@ -2119,17 +2386,49 @@ select:disabled {
   border-bottom: 1px solid var(--line);
 }
 
-.live-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  flex-wrap: wrap;
+/* ---------- live run preview ---------- */
+.progress-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr);
+  gap: var(--space-5);
 }
 
-.live-state {
+.progress-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.pill-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: var(--step--1);
+}
+
+.pill-live {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.progress-line {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-2);
 }
 
 .pulse {
@@ -2152,10 +2451,8 @@ select:disabled {
 }
 
 .progress {
-  flex: 1;
-  min-width: 140px;
-  height: 6px;
-  border-radius: 3px;
+  height: 8px;
+  border-radius: 4px;
   background: var(--overlay);
   overflow: hidden;
 }
@@ -2163,7 +2460,95 @@ select:disabled {
 .progress span {
   display: block;
   height: 100%;
+  border-radius: 4px;
   background: var(--accent);
+}
+
+.run-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--step--1);
+}
+
+.monitor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.monitor-head {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+}
+
+.meter-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--step--1);
+}
+
+.meter-top span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.meter-top strong {
+  color: var(--text);
+}
+
+.meter-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--overlay);
+  overflow: hidden;
+}
+
+.meter-bar span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.meter-bar .tone-warn {
+  background: var(--warn);
+}
+
+.meter-bar .tone-bad {
+  background: var(--bad);
+}
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
 }
 
 .collectors {
@@ -2177,12 +2562,54 @@ select:disabled {
   grid-template-columns: 100px minmax(0, 1fr) auto;
   gap: var(--space-3);
   align-items: center;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-2) 0;
   border-bottom: 1px solid var(--line);
 }
 
 .collectors li:last-child {
   border-bottom: 0;
+}
+
+/* A blurred stand-in chart under the reason, as Unsloth does for Eval Loss. */
+.not-configured {
+  position: relative;
+  min-height: 190px;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.ghost-chart {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(170deg, transparent 38%, rgba(255, 128, 150, 0.22) 40%, transparent 46%),
+    repeating-linear-gradient(0deg, var(--line) 0 1px, transparent 1px 38px);
+  filter: blur(3px);
+  opacity: 0.6;
+}
+
+.not-configured-text {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 190px;
+  padding: var(--space-4);
+  text-align: center;
+}
+
+.not-configured-text svg {
+  width: 22px;
+  height: 22px;
+  color: var(--text-3);
+}
+
+.not-configured-text p {
+  max-width: 44ch;
+  margin: 0;
+  color: var(--text-2);
 }
 
 /* ---------- responsive ---------- */
@@ -2265,8 +2692,23 @@ select:disabled {
     max-height: none;
   }
 
-  .configure,
   .export-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .card-row-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .card-row-3 > :last-child {
+    grid-column: 1 / -1;
+  }
+
+  .form-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .progress-split {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -2535,8 +2977,21 @@ select:disabled {
     min-width: 0;
   }
 
-  .form-grid {
+  .form-grid,
+  .form-row,
+  .card-row-3,
+  .card-row-2,
+  .chart-grid,
+  .meters {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .run-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .card-head {
+    flex-wrap: wrap;
   }
 
   .bin {

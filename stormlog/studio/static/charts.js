@@ -19,7 +19,7 @@ export function niceTicks(max, count = 4) {
   return ticks;
 }
 
-const PAD = { top: 10, right: 12, bottom: 24, left: 52 };
+const PAD = { top: 10, right: 12, bottom: 24, left: 64 };
 
 function pointKey(point) {
   return `${point.request_id}@${point.line}`;

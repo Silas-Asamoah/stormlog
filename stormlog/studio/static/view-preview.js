@@ -4,14 +4,15 @@
 // synthetic data. The Configure form is real: it validates, saves locally
 // and builds the equivalent `stormlog infer profile` command to run today.
 
-import { html, useMemo, useState } from "./vendor/preact-htm.js";
+import { html, useId, useMemo, useState } from "./vendor/preact-htm.js";
 import { useResource } from "./hooks.js";
 import { reasonText } from "./format.js";
-import { Badge, Banner, Button, CopyButton, Field, Icon, Metric, Panel, Segmented, Select } from "./ui.js";
-import { LatencyScatter } from "./charts.js";
+import { Badge, Banner, Button, CopyButton, Field, Icon, Segmented, Select } from "./ui.js";
+import { LatencyScatter, SampleBand } from "./charts.js";
 import {
   ADAPTERS,
   ARRIVALS,
+  CLIENT_MONITOR,
   COLLECTORS,
   DEFAULT_CONFIG,
   ENGINES,
@@ -20,6 +21,7 @@ import {
   RECORDER_LIMITS,
   SIGNALS,
   liveSeries,
+  rssBuckets,
 } from "./preview-data.js";
 
 const SAVED_KEY = "stormlog.studio.saved_configs";
@@ -31,6 +33,46 @@ function PreviewBanner({ what }) {
     ${what} No Studio route serves this yet${jobs ? html` (jobs: <code>${jobs.state}</code>, ${reasonText(jobs.reason)?.toLowerCase()})` : ""}. Nothing on this screen was measured.
   </${Banner}>`;
 }
+
+// ---------- shared pieces ----------
+
+// A section with an icon tile, a title and a one-line purpose.
+function Card({ icon, tone = "accent", title, subtitle = null, badge = null, actions = null, children, class: extra = "" }) {
+  const id = `card-${useId()}`;
+  return html`<section class=${`card ${extra}`} aria-labelledby=${id}>
+    <header class="card-head">
+      <span class=${`card-icon card-icon-${tone}`} aria-hidden="true"><${Icon} name=${icon} /></span>
+      <div class="card-title">
+        <h2 id=${id}>${title}${badge && html`<span class="card-badge">${badge}</span>`}</h2>
+        ${subtitle && html`<p>${subtitle}</p>`}
+      </div>
+      ${actions && html`<div class="card-actions">${actions}</div>`}
+    </header>
+    <div class="card-body">${children}</div>
+  </section>`;
+}
+
+function QuickGuide({ steps }) {
+  return html`<ol class="quick-guide">${steps.map((step, i) => html`<li><span class="step-n" aria-hidden="true">${i + 1}</span><span>${step}</span></li>`)}</ol>`;
+}
+
+// One value as a labelled bar. The text carries the value; the bar repeats it.
+function Meter({ label, icon, value, share, tone = "ok" }) {
+  return html`<div class="meter">
+    <div class="meter-top"><span><${Icon} name=${icon} /> ${label}</span><strong class="mono">${value}</strong></div>
+    <div class="meter-bar" aria-hidden="true"><span class=${`tone-${tone}`} style=${{ width: `${Math.min(Math.max(share, 0), 1) * 100}%` }}></span></div>
+  </div>`;
+}
+
+// What an unconfigured collector would draw, and how to turn it on.
+function NotConfigured({ title, children }) {
+  return html`<div class="not-configured">
+    <div class="ghost-chart" aria-hidden="true"></div>
+    <div class="not-configured-text"><${Icon} name="live" /><strong>${title}</strong><p>${children}</p></div>
+  </div>`;
+}
+
+const plainList = (value) => compact(value).split(",").filter(Boolean);
 
 // ---------- configure ----------
 
@@ -141,107 +183,181 @@ function Configure() {
     resolved_at_start: ["engine version", "model revision", "tokenizer version", "GPU identity"],
   };
 
+  const caseCount = (config.arrival === "closed" ? plainList(config.concurrency) : plainList(config.rate)).length * plainList(config.inputTokens).length * plainList(config.outputTokens).length;
+  const perCase = (Number(config.requests) || 0) + (Number(config.warmup) || 0);
+  const reset = () => {
+    setConfig(DEFAULT_CONFIG);
+    setTouched(false);
+  };
+
   return html`<div class="configure">
-    <form class="config-form" onSubmit=${(e) => e.preventDefault()} novalidate>
-      <${Panel} title="Endpoint">
-        <div class="panel-body form-grid">
-          <${Field} label="Engine"><${Select} value=${config.engine} options=${ENGINES} onChange=${set("engine")} /></${Field}>
-          <${Field} label="Base URL" error=${err("baseUrl")} hint="OpenAI-compatible /v1 base">${input("baseUrl", { type: "url", inputmode: "url" })}</${Field}>
-          <${Field} label="Model" error=${err("model")}>${input("model", { placeholder: "meta-llama/Llama-3.1-8B-Instruct" })}</${Field}>
-          <${Field} label="Tokenizer"><${Select} value=${config.tokenizer} onChange=${set("tokenizer")} options=${["auto", "none", "tiktoken", "transformers"].map((v) => ({ value: v, label: v }))} /></${Field}>
-          <p class="note span-2"><${Icon} name="lock" /> No API key field: engine credentials stay with the service, out of the browser, URLs, logs and exports.</p>
-        </div>
-      </${Panel}>
-      <${Panel} title="Workload">
-        <div class="panel-body form-grid">
+    <${Card} icon="configure" title="Endpoint" subtitle="The engine, address and model under test" badge="OpenAI-compatible">
+      <div class="form-row">
+        <${Field} label="Engine"><${Select} value=${config.engine} options=${ENGINES} onChange=${set("engine")} /></${Field}>
+        <${Field} label="Base URL" error=${err("baseUrl")} hint="OpenAI-compatible /v1 base">${input("baseUrl", { type: "url", inputmode: "url" })}</${Field}>
+        <${Field} label="Model" error=${err("model")}>${input("model", { placeholder: "meta-llama/Llama-3.1-8B-Instruct" })}</${Field}>
+        <${Field} label="Tokenizer"><${Select} value=${config.tokenizer} onChange=${set("tokenizer")} options=${["auto", "none", "tiktoken", "transformers"].map((v) => ({ value: v, label: v }))} /></${Field}>
+      </div>
+      <p class="note"><${Icon} name="lock" /> No API key field: engine credentials stay with the service, out of the browser, URLs, logs and exports.</p>
+    </${Card}>
+
+    <form class="card-row card-row-3" onSubmit=${(e) => e.preventDefault()} novalidate>
+      <${Card} icon="requests" tone="info" title="Workload" subtitle="Arrival pattern and request shapes">
+        <div class="form-grid">
           <${Field} label="Arrival"><${Select} value=${config.arrival} options=${ARRIVALS} onChange=${set("arrival")} /></${Field}>
           ${config.arrival === "closed"
             ? html`<${Field} label="Concurrency" error=${err("concurrency")} hint="One case per level">${input("concurrency", { inputmode: "numeric" })}</${Field}>`
             : html`<${Field} label="Rate, req/s" error=${err("rate")}>${input("rate", { inputmode: "decimal", placeholder: "2,4,8" })}</${Field}>`}
           <${Field} label="Input tokens" error=${err("inputTokens")}>${input("inputTokens", { inputmode: "numeric" })}</${Field}>
           <${Field} label="Output tokens" error=${err("outputTokens")}>${input("outputTokens", { inputmode: "numeric" })}</${Field}>
-          <${Field} label="Measured requests per case" error=${err("requests")}>${input("requests", { inputmode: "numeric" })}</${Field}>
-          <${Field} label="Warmup requests per case" error=${err("warmup")}>${input("warmup", { inputmode: "numeric" })}</${Field}>
-          <${Field} label="Cache state"><${Select} value=${config.cacheState} onChange=${set("cacheState")} options=${[{ value: "unspecified", label: "Unspecified" }, { value: "cold", label: "Cold (recorded, not verified)" }]} /></${Field}>
-          <${Field} label="Responses"><${Segmented} label="Responses" value=${config.stream ? "stream" : "full"} onChange=${(v) => set("stream")(v === "stream")} options=${[{ value: "stream", label: "Streaming" }, { value: "full", label: "Non-streaming" }]} /></${Field}>
+          <${Field} label="Responses" class="span-2"><${Segmented} label="Responses" value=${config.stream ? "stream" : "full"} onChange=${(v) => set("stream")(v === "stream")} options=${[{ value: "stream", label: "Streaming" }, { value: "full", label: "Non-streaming" }]} /></${Field}>
         </div>
-      </${Panel}>
-      <${Panel} title="Evidence and objectives">
-        <div class="panel-body form-grid">
-          <${Field} label="System sampler" hint="psutil observes this client, not the server"><${Select} value=${config.sampler} onChange=${set("sampler")} options=${["auto", "none", "psutil", "nvidia-smi"].map((v) => ({ value: v, label: v }))} /></${Field}>
-          <${Field} label="Output artifact" error=${err("output")}>${input("output")}</${Field}>
+        <details class="advanced">
+          <summary><${Icon} name="chevronDown" /> Advanced</summary>
+          <div class="form-grid">
+            <${Field} label="Warmup requests per case" error=${err("warmup")}>${input("warmup", { inputmode: "numeric" })}</${Field}>
+            <${Field} label="Cache state"><${Select} value=${config.cacheState} onChange=${set("cacheState")} options=${[{ value: "unspecified", label: "Unspecified" }, { value: "cold", label: "Cold (recorded, not verified)" }]} /></${Field}>
+          </div>
+        </details>
+      </${Card}>
+
+      <${Card} icon="sources" tone="warn" title="Parameters" subtitle="Sample size, evidence and objectives">
+        <div class="slider-field">
+          <div class="slider-top">
+            <label for="requests-number">Measured requests per case</label>
+            ${input("requests", { id: "requests-number", type: "number", min: "1", inputmode: "numeric", class: "slider-number" })}
+          </div>
+          <input type="range" min="10" max="1000" step="10" aria-label="Measured requests per case" value=${Math.min(Math.max(Number(config.requests) || 10, 10), 1000)} onInput=${(e) => set("requests")(e.currentTarget.value)} />
+          ${err("requests") ? html`<span class="field-error" role="alert">${err("requests")}</span>` : html`<span class="field-hint">Sent after warmup. More requests tighten the p95 and p99 estimates.</span>`}
+        </div>
+        <div class="form-grid">
           <${Field} label="SLO · client TTFT, ms" error=${err("sloTtft")}>${input("sloTtft", { inputmode: "decimal", placeholder: "500" })}</${Field}>
           <${Field} label="SLO · client E2E, ms" error=${err("sloE2e")}>${input("sloE2e", { inputmode: "decimal", placeholder: "2000" })}</${Field}>
-          <${Field} label="Name this configuration" class="span-2">${input("name", { placeholder: "Optional" })}</${Field}>
+          <${Field} label="System sampler" hint="psutil observes this client, not the server"><${Select} value=${config.sampler} onChange=${set("sampler")} options=${["auto", "none", "psutil", "nvidia-smi"].map((v) => ({ value: v, label: v }))} /></${Field}>
+          <${Field} label="Output artifact" error=${err("output")}>${input("output")}</${Field}>
         </div>
-      </${Panel}>
+      </${Card}>
+
+      <${Card} icon="play" title="Run" subtitle="Start, save or reproduce this run">
+        <dl class="run-plan">
+          <div><dt>Cases</dt><dd class="mono">${caseCount || "—"}</dd></div>
+          <div><dt>Requests per case</dt><dd class="mono">${perCase || "—"}</dd></div>
+          <div><dt>Total requests</dt><dd class="mono">${caseCount && perCase ? (caseCount * perCase).toLocaleString() : "—"}</dd></div>
+        </dl>
+        <${Button} variant="primary" icon="play" class="btn-block" disabled>Start run</${Button}>
+        <p class="note">${valid ? "Ready to start, but Studio cannot launch jobs yet. Run the command below, then open its artifact here." : Object.values(errors)[0]}</p>
+        <p class="field-label">Run configuration</p>
+        <div class="button-row">
+          <${CopyButton} text=${profileCommand(config).replace(/ \\\n {2}/g, " ")} label="Copy command" />
+          <${Button} icon="check" onClick=${save}>Save</${Button}>
+          <${Button} icon="refresh" onClick=${reset}>Reset</${Button}>
+        </div>
+        <${Field} label="Name this configuration">${input("name", { placeholder: "Optional" })}</${Field}>
+      </${Card}>
     </form>
-    <div class="config-side">
-      <${Panel} title="Run it today" meta="equivalent CLI">
-        <div class="panel-body">
+
+    <div class="card-row card-row-2">
+      <div class="card-stack">
+        <${Card} icon="file" tone="neutral" title="Run it today" subtitle="The equivalent stormlog infer profile command">
           <pre class="command"><code>${profileCommand(config)}</code></pre>
-          <div class="row-actions">
-            <${CopyButton} text=${profileCommand(config).replace(/ \\\n {2}/g, " ")} label="Copy command" />
-            <${Button} icon="check" onClick=${save}>Save configuration</${Button}>
-          </div>
-          <div class="start-gate">
-            <${Button} variant="primary" icon="play" disabled>Start run</${Button}>
-            <p class="note">${valid ? "Ready to start, but Studio cannot launch jobs yet. Run the command, then open its artifact here." : Object.values(errors)[0]}</p>
-          </div>
-        </div>
-      </${Panel}>
-      <${Panel} title="Resolved manifest" meta="saved with the run">
-        <pre class="raw-text" tabindex="0">${JSON.stringify(manifest, null, 2)}</pre>
-      </${Panel}>
-      <${Panel} title="Saved configurations" meta=${String(saved.length)}>
-        <div class="panel-body">
+        </${Card}>
+        <${Card} icon="sources" tone="neutral" title="Resolved manifest" subtitle="Saved with the run; versions resolve at start">
+          <pre class="raw-text" tabindex="0">${JSON.stringify(manifest, null, 2)}</pre>
+        </${Card}>
+      </div>
+      <div class="card-stack">
+        <${Card} icon="guide" tone="info" title="Quick guide">
+          <${QuickGuide} steps=${[
+            "Point Studio at an OpenAI-compatible endpoint and name the model",
+            "Choose the arrival pattern and the input and output token cases",
+            "Set the sample size and any client SLOs you report against",
+            "Copy the command and run it where the profiler should live",
+            "Open the artifact in Requests to investigate and compare",
+          ]} />
+        </${Card}>
+        <${Card} icon="check" tone="neutral" title="Saved configurations" badge=${String(saved.length)}>
           ${saved.length
             ? html`<ul class="saved-list">${saved.map(
-                (s) => html`<li>
-                  <span class="mono">${s.name}</span>
+                (c) => html`<li>
+                  <span class="mono">${c.name}</span>
                   <span class="row-actions">
-                    <${Button} variant="ghost" onClick=${() => setConfig({ ...DEFAULT_CONFIG, ...s })}>Load</${Button}>
-                    <${Button} variant="ghost" icon="close" aria-label=${`Delete ${s.name}`} onClick=${() => remove(s.name)} />
+                    <${Button} variant="ghost" onClick=${() => setConfig({ ...DEFAULT_CONFIG, ...c })}>Load</${Button}>
+                    <${Button} variant="ghost" icon="close" aria-label=${`Delete ${c.name}`} onClick=${() => remove(c.name)} />
                   </span>
                 </li>`,
               )}</ul>`
-            : html`<p class="note">Saved here, in this browser only. Nothing is sent to Studio.</p>`}
-        </div>
-      </${Panel}>
+            : html`<p class="note">Saved in this browser only. Nothing is sent to Studio.</p>`}
+        </${Card}>
+      </div>
     </div>
   </div>`;
 }
 
 // ---------- live run ----------
 
+function duration(seconds) {
+  const m = Math.floor(seconds / 60);
+  return m ? `${m}m ${String(Math.round(seconds % 60)).padStart(2, "0")}s` : `${Math.round(seconds)}s`;
+}
+
 function Live() {
   const points = useMemo(liveSeries, []);
+  const rss = useMemo(rssBuckets, []);
   const [paused, setPaused] = useState(false);
   const s = LIVE_STATUS;
+  const share = s.completed / s.planned;
+  const rate = s.completed / s.elapsedS;
   return html`
-    <div class="live-head">
-      <div class="live-state"><span class="pulse" aria-hidden="true"></span><strong>Running</strong> · ${s.phase} · <span class="mono">${s.caseId}</span></div>
-      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax=${s.plannedS} aria-valuenow=${s.elapsedS} aria-label="Run progress">
-        <span style=${{ width: `${(s.elapsedS / s.plannedS) * 100}%` }}></span>
+    <${Card}
+      icon="live"
+      class="progress-card"
+      title="Run progress"
+      subtitle=${`Measuring ${s.caseId}, case ${s.caseIndex} of ${s.cases}`}
+      actions=${html`
+        <${Button} variant="ghost" icon=${paused ? "play" : "pause"} onClick=${() => setPaused(!paused)}>${paused ? "Resume view" : "Pause view"}</${Button}>
+        <${Button} class="btn-danger" icon="stop" disabled>Stop and save</${Button}>`}
+    >
+      <div class="progress-split">
+        <div class="progress-main">
+          <div class="pill-row">
+            <span class="pill pill-live"><span class="pulse" aria-hidden="true"></span>${paused ? "View paused" : "Running"}</span>
+            <span class="subtle">${s.phase} phase</span>
+            <span class="pill">${Math.round(share * 100)}% complete</span>
+          </div>
+          <div class="progress-line"><span>Requests ${s.completed} / ${s.planned}</span><span class="mono">${Math.round(share * 100)}%</span></div>
+          <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax=${s.planned} aria-valuenow=${s.completed} aria-label="Completed requests">
+            <span style=${{ width: `${share * 100}%` }}></span>
+          </div>
+          <dl class="run-stats">
+            <div><dt>Sent</dt><dd class="mono">${s.sent}</dd></div>
+            <div><dt>In flight</dt><dd class="mono">${s.inFlight}</dd></div>
+            <div><dt>Failed</dt><dd class="mono tone-bad-text">${s.failed}</dd></div>
+            <div><dt>Model</dt><dd class="mono ellipsis" title=${s.model}>${s.model}</dd></div>
+            <div><dt>Engine</dt><dd>${s.engine}</dd></div>
+          </dl>
+          <p class="run-foot mono">
+            <span>Elapsed ${duration(s.elapsedS)}</span>
+            <span>Planned ${duration(s.plannedS)}</span>
+            <span>${rate.toFixed(1)} req/s completed</span>
+            <span>${s.outputTokens.toLocaleString()} output tokens</span>
+          </p>
+        </div>
+        <div class="monitor">
+          <div class="monitor-head"><span>Client host monitor</span><span class="subtle">${paused ? "paused" : "live"}</span></div>
+          <div class="meters">${CLIENT_MONITOR.map((m) => html`<${Meter} ...${m} />`)}</div>
+          <p class="note">This machine only. It does not show which device served the endpoint.</p>
+        </div>
       </div>
-      <span class="mono subtle">${s.elapsedS} / ${s.plannedS} s</span>
-      <${Button} variant="ghost" icon=${paused ? "play" : "pause"} onClick=${() => setPaused(!paused)}>${paused ? "Resume view" : "Pause view"}</${Button}>
-      <${Button} disabled>Stop and save</${Button}>
-    </div>
+    </${Card}>
     <p class="note">Pausing the view freezes this page only; the run keeps going on the server. Closing the tab never stops a job.</p>
-    <dl class="metrics">
-      <${Metric} label="Sent" text=${String(s.sent)} detail=${`${s.inFlight} in flight`} />
-      <${Metric} label="Completed" text=${String(s.completed)} detail=${`${s.failed} failed`} />
-      <${Metric} label="Failure share" text=${((s.failed / s.completed) * 100).toFixed(1)} unit="%" tone="bad" detail="of completed requests" />
-      <${Metric} label="E2E p95" text=${null} reason="samples arrive with the live stream" />
-      <${Metric} label="Output rate" text=${null} reason="needs a rate interval" />
-      <${Metric} label="Freshness" text="0.4" unit="s ago" detail="last client record" />
-    </dl>
-    <div class="plots">
-      <${Panel} title="Latency over time" meta="synthetic">
-        <div class="panel-body"><${LatencyScatter} points=${points} yLabel="E2E" xMaxMs=${90000} description="Synthetic latency preview" /></div>
-      </${Panel}>
-      <${Panel} title="Collector health" meta="loss and freshness">
+    <div class="chart-grid">
+      <${Card} icon="requests" title="Latency over time" subtitle="E2E per request, client side">
+        <${LatencyScatter} points=${points} yLabel="E2E" xMaxMs=${90000} description="Synthetic latency preview" />
+      </${Card}>
+      <${Card} icon="recorder" tone="info" title="Client process RSS" subtitle="psutil, min and max per bucket with the last value">
+        <${SampleBand} field="process_rss_bytes" data=${rss} />
+      </${Card}>
+      <${Card} icon="refresh" tone="warn" title="Collector health" subtitle="Loss and freshness per source">
         <ul class="collectors">${COLLECTORS.map(
           (c) => html`<li>
             <span class=${`status tone-${c.state === "healthy" ? "ok" : c.state === "stale" ? "warn" : "neutral"}`}><span class="dot" aria-hidden="true"></span>${c.state}</span>
@@ -249,7 +365,12 @@ function Live() {
             <span class="mono subtle">${c.freshness || "—"}</span>
           </li>`,
         )}</ul>
-      </${Panel}>
+      </${Card}>
+      <${Card} icon="cpu" tone="neutral" title="Server queue, prefill and decode" subtitle="vLLM spans">
+        <${NotConfigured} title="Collector not configured">
+          Start vLLM with OTLP tracing and pass <code>--vllm-spans-listen</code> to track queue, prefill and decode for each request.
+        </${NotConfigured}>
+      </${Card}>
     </div>
   `;
 }
@@ -257,14 +378,25 @@ function Live() {
 // ---------- recorder ----------
 
 function Recorder() {
-  return html`<div class="two-col">
-    <${Panel} title="Bounds" meta="enforced by the recorder (#219)">
-      <table class="data-table compact">
-        <thead><tr><th scope="col">Limit</th><th scope="col">Setting</th><th scope="col">At the bound</th></tr></thead>
-        <tbody>${RECORDER_LIMITS.map((l) => html`<tr><th scope="row">${l.key}</th><td class="mono">${l.value}</td><td>${l.rule}</td></tr>`)}</tbody>
-      </table>
-    </${Panel}>
-    <${Panel} title="Capture history" meta="lost records and skipped triggers stay visible">
+  return html`<div class="card-row card-row-2">
+    <div class="card-stack">
+      <${Card} icon="recorder" title="Bounds" subtitle="Every capture stays inside these limits (#219)">
+        <table class="data-table compact">
+          <thead><tr><th scope="col">Limit</th><th scope="col">Setting</th><th scope="col">At the bound</th></tr></thead>
+          <tbody>${RECORDER_LIMITS.map((l) => html`<tr><th scope="row">${l.key}</th><td class="mono">${l.value}</td><td>${l.rule}</td></tr>`)}</tbody>
+        </table>
+      </${Card}>
+      <${Card} icon="guide" tone="info" title="Quick guide">
+        <${QuickGuide} steps=${[
+          "Set the history window the ring buffer keeps",
+          "Bound each capture's duration and the storage budget",
+          "Add cooldown and concurrency so triggers cannot pile up",
+          "Read lost records and skipped triggers in the history",
+          "Trust overhead only once it is measured (#221)",
+        ]} />
+      </${Card}>
+    </div>
+    <${Card} icon="live" tone="warn" title="Capture history" subtitle="Lost records and skipped triggers stay visible">
       <div class="table-scroll">
         <table class="data-table compact">
           <thead><tr><th scope="col">At</th><th scope="col">Trigger</th><th scope="col">State</th><th scope="col" class="num">Lost</th><th scope="col" class="num">Size</th><th scope="col">Overhead</th></tr></thead>
@@ -280,8 +412,8 @@ function Recorder() {
           )}</tbody>
         </table>
       </div>
-      <p class="note panel-note">Overhead is “unknown” until it is measured with the qualification protocol (#221). There is no “production-safe” badge without a measurement.</p>
-    </${Panel}>
+      <p class="note">Overhead is “unknown” until it is measured with the qualification protocol (#221). There is no “production-safe” badge without a measurement.</p>
+    </${Card}>
   </div>`;
 }
 
@@ -291,7 +423,7 @@ const SIGNAL_TONES = { available: "ok", partial: "warn", planned: "info", not_ap
 const SIGNAL_LABELS = { available: "Available", partial: "Partial", planned: "Planned", not_applicable: "n/a" };
 
 function Adapters() {
-  return html`<${Panel} title="Engine capabilities" meta="what each adapter can observe">
+  return html`<${Card} icon="adapters" title="Engine capabilities" subtitle="What each adapter can observe, by version">
     <div class="table-scroll">
       <table class="data-table">
         <thead><tr><th scope="col">Engine</th><th scope="col">Version</th>${SIGNALS.map((s) => html`<th scope="col">${s}</th>`)}<th scope="col">Issues</th></tr></thead>
@@ -305,8 +437,8 @@ function Adapters() {
         )}</tbody>
       </table>
     </div>
-    <p class="note panel-note">A partial adapter stays usable for the signals it supports. TensorRT core uses generic inference stages without token metrics. Unavailable panels name the missing signal instead of hiding.</p>
-  </${Panel}>`;
+    <p class="note">A partial adapter stays usable for the signals it supports. TensorRT core uses generic inference stages without token metrics. Unavailable panels name the missing signal instead of hiding.</p>
+  </${Card}>`;
 }
 
 const SURFACES = {

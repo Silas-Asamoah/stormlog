@@ -36,6 +36,9 @@ const ICONS = {
   link: "M7 9l2-2M6 5.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M10 10.5l-1 1A2.5 2.5 0 0 1 5.5 8l1-1",
   pin: "M6 2.5h4l-.5 4 2 2H4.5l2-2zM8 8.5v5",
   dot: "M8 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z",
+  cpu: "M5 5h6v6H5zM6.5 2.5v2.5M9.5 2.5v2.5M6.5 11v2.5M9.5 11v2.5M2.5 6.5H5M2.5 9.5H5M11 6.5h2.5M11 9.5h2.5",
+  stop: "M4.5 4.5h7v7h-7z",
+  guide: "M3.5 3h6l3 3v7h-9zM5.5 7.5h5M5.5 10h3",
 };
 
 export function Icon({ name, label = null, size = 16 }) {

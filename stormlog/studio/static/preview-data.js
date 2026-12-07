@@ -69,13 +69,40 @@ export function liveSeries() {
 export const LIVE_STATUS = {
   phase: "measured",
   caseId: "c8_in4096_out128",
+  caseIndex: 4,
+  cases: 6,
+  model: "meta-llama/Llama-3.1-8B-Instruct",
+  engine: "vLLM",
   elapsedS: 90,
   plannedS: 240,
+  planned: 768,
   sent: 312,
   completed: 296,
   failed: 9,
   inFlight: 8,
+  outputTokens: 37888,
 };
+
+// Client-host meters only: psutil sees the profiler's machine, not the server.
+export const CLIENT_MONITOR = [
+  { label: "Client CPU", icon: "cpu", value: "38%", share: 0.38, tone: "ok" },
+  { label: "Process RSS", icon: "recorder", value: "1.21 / 16 GiB", share: 1.21 / 16, tone: "ok" },
+  { label: "Records dropped", icon: "alert", value: "0 of 296", share: 0, tone: "ok" },
+  { label: "Metrics scrape", icon: "refresh", value: "12.1 s old", share: 0.81, tone: "warn" },
+];
+
+// Client process RSS as min/max/last buckets, the shape /artifact/samples sends.
+export function rssBuckets() {
+  const random = seeded(7);
+  const buckets = [];
+  let level = 1.02e9;
+  for (let i = 0; i < 45; i += 1) {
+    level += (random() - 0.35) * 1.4e7;
+    const spread = 2e7 + random() * 3e7;
+    buckets.push({ start_ms: i * 2000, min: level - spread, max: level + spread, last: level + (random() - 0.5) * spread });
+  }
+  return { method: "bucket_min_max_last", buckets };
+}
 
 export const COLLECTORS = [
   { name: "Client request log", state: "healthy", detail: "296 records, 0 dropped", freshness: "0.4 s ago" },
