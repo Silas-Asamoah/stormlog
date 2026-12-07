@@ -209,7 +209,7 @@ function ScopeLine({ query, selection, counts, recorded, update }) {
       ${filtered > 0 &&
       html`<${Button} variant="ghost" onClick=${() => update(clearedFilters())}>Reset filters</${Button}>`}
     </div>
-    <p class="scope-note">Latency and token summaries use successful requests only</p>
+    <p class="scope-note">Latency and token summaries use successful requests only · output rate is client-side, not per-GPU throughput</p>
   </div>`;
 }
 
@@ -283,7 +283,7 @@ function Metrics({ summary, catalog }) {
       detail=${out.known > 0 && throughput && throughput.interval_seconds != null
         ? `${fmtCount(out.known)}/${fmtCount(out.eligible)} counts · ${fmtNumber(throughput.interval_seconds, 1)} s`
         : null}
-      title=${traceTitle(catalog, "throughput.output_tokens_per_second")}
+      title=${[traceTitle(catalog, "throughput.output_tokens_per_second"), "Seen from the client over the request span: not per-GPU throughput. Missing counts make it partial."].filter(Boolean).join("\n")}
     />
     <${Metric}
       label="Exact output counts"
