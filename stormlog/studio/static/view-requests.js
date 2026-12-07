@@ -434,10 +434,10 @@ function Plots({ path, gen, query, filters, selected, spanMs, playheadMs, update
 // ---------- replay ----------
 
 const SPEEDS = [
-  { value: "0.25", label: "0.25×" },
   { value: "1", label: "1×" },
   { value: "4", label: "4×" },
   { value: "12", label: "12×" },
+  { value: "24", label: "24×" },
 ];
 
 // Replay moves `completed_by_ms`: the server keeps requests that ended by

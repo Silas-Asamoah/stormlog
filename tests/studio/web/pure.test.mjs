@@ -136,3 +136,21 @@ test("the configure preview validates and builds a real CLI command", () => {
   assert.match(command, /--slo ttft:500/);
   assert.doesNotMatch(command, /--slo e2e/);
 });
+
+test("the catalog's current value reads the summary at the metric's key", async () => {
+  const { currentValue } = await import(`${STATIC}/view-sources.js`);
+  const summary = {
+    counts: { offered: 120 },
+    failure: { share: 0.0417 },
+    throughput: { output_tokens_per_second: 1534.2 },
+    latency: { metrics: { "client.ttft": { successful: { p50: { value_ms: 410.2, n: 115 }, p95: { value_ms: 616.4, n: 115 } } } } },
+  };
+  assert.equal(currentValue(summary, { key: "counts.offered", unit: "requests", status: "indexed" }).text, "120");
+  assert.equal(currentValue(summary, { key: "failure.share", unit: "ratio", status: "indexed" }).text, "4.2 %");
+  assert.equal(currentValue(summary, { key: "throughput.output_tokens_per_second", unit: "tokens/s", status: "indexed" }).text, "1,534 tokens/s");
+  const ttft = currentValue(summary, { key: "client.ttft", unit: "ms", status: "indexed" });
+  assert.equal(ttft.text, "410.2 / 616.4 ms");
+  assert.match(ttft.sub, /n=115/);
+  assert.equal(currentValue(summary, { key: "server.ttft", unit: "ms", status: "not_indexed" }), null);
+  assert.equal(currentValue(summary, { key: "request.gaps", unit: "ms", status: "indexed" }), null);
+});
