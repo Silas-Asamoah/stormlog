@@ -199,6 +199,19 @@ def test_investigate_an_artifact_from_the_direct_link(
     _expect(inspector).to_contain_text("End to end")
     _expect(inspector).to_contain_text("After first token")
 
+    # Replay plays into a completed-by filter; scrubbing to the start pins
+    # the selection outside the population instead of replacing it.
+    page.get_by_role("button", name="Play replay").click()
+    page.get_by_role("button", name="Pause replay").click()
+    _expect(page).to_have_url(re.compile(r"completed_by_ms="))
+    slider = page.locator('.replay input[type="range"]')
+    slider.fill("0")
+    slider.dispatch_event("change")
+    _expect(inspector).to_contain_text("Pinned outside the selection")
+    _expect(inspector.locator("p.mono.wrap")).to_have_text(request_id)
+    page.get_by_role("button", name="Clear the replay position").click()
+    _expect(page).not_to_have_url(re.compile(r"completed_by_ms="))
+
     # Export request saves that one original line, byte for byte.
     with page.expect_download() as saving:
         inspector.get_by_role("button", name="Export request").click()

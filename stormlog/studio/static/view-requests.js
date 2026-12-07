@@ -696,8 +696,8 @@ export function RequestsView({ route }) {
   const origin = artifactDoc?.artifact?.origin_ns;
   const session = artifactDoc?.session;
   const spanMs = useMemo(() => {
-    const end = session?.ended_at_ns || summary.data?.freshness?.last_record_ns;
-    return nsDeltaMs(end, origin) || 0;
+    // The later of the two: a session end can be recorded as its start.
+    return Math.max(nsDeltaMs(session?.ended_at_ns, origin) || 0, nsDeltaMs(summary.data?.freshness?.last_record_ns, origin) || 0);
   }, [session?.ended_at_ns, summary.data?.freshness?.last_record_ns, origin]);
 
   const cases = artifactDoc?.cases || [];
