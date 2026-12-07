@@ -26,6 +26,9 @@
     "inspector.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
+    "main.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
     "preview-data.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
