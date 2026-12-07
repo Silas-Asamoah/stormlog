@@ -7,10 +7,9 @@ Python process reads the artifacts under one directory, computes
 every number with Stormlog's own code, and serves a browser frontend that
 only formats and draws what the server sent.
 
-This page covers starting Studio, signing in, and the security model. The
-frontend is still being built: this release ships the server, its security
-layer, the artifact routes in the [API reference](studio_api.md), and a
-placeholder page.
+This page covers starting Studio, signing in, using the workspace, and the
+security model. The routes the frontend calls are in the
+[API reference](studio_api.md).
 
 ## Platforms
 
@@ -101,6 +100,39 @@ too). The directory is created with mode 0700. While Studio runs it holds:
 
 Both are removed when Studio stops. A file left by a killed Studio is
 ignored by `stormlog studio url`.
+
+## Using the workspace
+
+Every view's state lives in the address bar, so a link reopens the same
+artifact, filters and selected request.
+
+- **Workspace** lists what the last scan found under the root. Open an
+  inference artifact from the list or from the picker at the top.
+- **Requests** applies one filter set (case, phase, status, stream, output
+  count source, search, time window, latency range) to the metric strip,
+  the latency plot, the distribution and the request table, so all four
+  describe the same requests. Click a histogram bin to filter to its exact
+  latency range; click it again to clear it. **Replay** moves a playhead
+  over the saved records; it does not rerun anything. A metric Studio
+  cannot compute shows as unavailable with its reason, never as zero.
+- The **request inspector** keeps the selected request in view while the
+  filters change, and says when it falls outside them. It shows client
+  timings, token counts with where each count came from, chunk arrival
+  gaps, and the original JSONL line.
+- **Comparison** shows every measured case, including all-failed ones,
+  with differences from a baseline you pick. Differences are plain
+  arithmetic, not a significance test.
+- **Sources** shows which panels the artifact can fill and why the others
+  cannot, the metric catalog's formulas, the records Studio kept, and the
+  analyzer's report.
+- **Export** shows what a download of the selection will contain and the
+  fields to review before sharing it. The export copies lines as written;
+  it is not a redaction.
+
+The **Operate** screens (Configure run, Live run, Recorder, Adapters) are
+previews on synthetic data: Studio cannot start jobs yet. Configure run
+still validates its inputs and prints the equivalent
+`stormlog infer profile` command.
 
 ## Using Studio on another machine
 
