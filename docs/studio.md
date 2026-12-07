@@ -73,12 +73,25 @@ part after `#`), which browsers never send in a request line, a log or a
 `Referer` header. The page trades it once for a session token and removes
 it from the address bar.
 
-- A bootstrap token works once, for 10 minutes.
+Studio prints three lines when it starts:
+
+```text
+Open http://127.0.0.1:8790
+Code K7QM-4XD2 (type it at that address; single use, 10 minutes)
+Direct http://127.0.0.1:8790/#/auth?t=...
+```
+
+Studio opens the direct link itself. To sign in from another browser or
+tab, open the plain address and type the code; case and dashes do not
+matter. Five wrong codes in a row void every live code, so the code cannot
+be guessed in practice; run `stormlog studio url` for a new one.
+
+- A bootstrap token or a code works once, for 10 minutes.
 - A session token is kept in the browser's `localStorage` for that Studio
   instance, so new tabs, bookmarks and pasted deep links work. It stops
   working after 12 hours without a request, and when that Studio process
   exits.
-- To get a new sign-in URL for a running Studio, run
+- To get a new sign-in URL and code for a running Studio, run
   `stormlog studio url`. Give a page to open, such as
   `stormlog studio url '/requests?artifact=runs%2F042.jsonl'`. With several
   instances running, pick one with `--port`.

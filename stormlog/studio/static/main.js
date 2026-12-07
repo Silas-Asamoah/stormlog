@@ -2,11 +2,11 @@
 
 import { html, render, useEffect, useState } from "./vendor/preact-htm.js";
 import { onApiEvent } from "./api.js";
-import { currentInstance, forgetSession, signIn, SIGNED_OUT_MESSAGES } from "./auth.js";
+import { currentInstance, forgetSession, formatCode, signIn, signInWithCode, SIGNED_OUT_MESSAGES } from "./auth.js";
 import { useInterval, useResource, useRoute } from "./hooks.js";
 import { navigate } from "./router.js";
 import { NoArtifact, Shell } from "./shell.js";
-import { Loading } from "./ui.js";
+import { Button, Loading } from "./ui.js";
 import { WorkspaceView } from "./view-workspace.js";
 import { RequestsView } from "./view-requests.js";
 import { CompareView } from "./view-compare.js";
@@ -14,18 +14,68 @@ import { SourcesView } from "./view-sources.js";
 import { ExportView } from "./view-export.js";
 import { PreviewView } from "./view-preview.js";
 
-function SignedOut({ reason }) {
+function SignedOut({ reason, onSignedIn }) {
+  const [code, setCode] = useState("");
+  const [state, setState] = useState({ busy: false, error: null, locked: reason === "code_locked" });
+  const submit = async (event) => {
+    event.preventDefault();
+    if (code.replace("-", "").length !== 8) {
+      setState({ ...state, error: "The code has 8 characters, like K7QM-4XD2." });
+      return;
+    }
+    setState({ ...state, busy: true, error: null });
+    try {
+      onSignedIn(await signInWithCode(code));
+    } catch (error) {
+      const locked = error?.code === "code_locked";
+      const left = error?.details?.attempts_left;
+      setCode("");
+      setState({
+        busy: false,
+        locked,
+        error: locked
+          ? null
+          : error?.code === "code_invalid"
+            ? `That code is wrong, used or expired. ${left} ${left === 1 ? "try" : "tries"} left before every code is voided.`
+            : error?.message || "Signing in failed.",
+      });
+    }
+  };
   return html`<div class="signed-out">
     <div class="signed-out-card">
       <span class="brand-lockup">
-        <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M11.5 1.5 4 11h5l-1.5 7.5L15 9h-5z" /></svg>
+        <img class="brand-mark" src="/static/logo.png" alt="" width="22" height="22" />
         Stormlog <span class="brand-product">Studio</span>
       </span>
-      <h1>Sign in with a fresh link</h1>
-      <p>${SIGNED_OUT_MESSAGES[reason] || SIGNED_OUT_MESSAGES.unexpected}</p>
-      <p>Run this where Studio is running, then open the URL it prints:</p>
+      <h1>Sign in to Studio</h1>
+      <p>${SIGNED_OUT_MESSAGES[state.locked ? "code_locked" : reason] || SIGNED_OUT_MESSAGES.unexpected}</p>
+      ${!state.locked &&
+      html`<form class="code-form" onSubmit=${submit} noValidate>
+        <label class="field-label" for="signin-code">Sign-in code</label>
+        <div class="code-row">
+          <input
+            id="signin-code"
+            class="input code-input"
+            value=${code}
+            onInput=${(e) => setCode(formatCode(e.currentTarget.value))}
+            autocomplete="one-time-code"
+            autocapitalize="characters"
+            spellcheck="false"
+            inputmode="text"
+            maxlength="9"
+            placeholder="XXXX-XXXX"
+            aria-describedby="signin-help${state.error ? " signin-error" : ""}"
+            aria-invalid=${state.error ? "true" : null}
+            autofocus
+          />
+          <${Button} variant="primary" type="submit" disabled=${state.busy}>${state.busy ? "Signing in…" : "Sign in"}</${Button}>
+        </div>
+        ${state.error && html`<p id="signin-error" class="field-error" role="alert">${state.error}</p>`}
+        <p id="signin-help" class="subtle">It is on the <code>Code</code> line Studio printed, and works once, for 10 minutes.</p>
+      </form>`}
+      <p>${state.locked ? "Run this where Studio is running for a new code:" : "No code, or it expired? Run this where Studio is running:"}</p>
       <pre class="command"><code>stormlog studio url</code></pre>
-      <p class="subtle">Sign-in links carry a one-time token in the part after <code>#</code>, which the browser never sends to a server or a log.</p>
+      <p class="subtle">It prints a new link to open and a new code. Sign-in links carry a one-time token in the part after <code>#</code>, which the browser never sends to a server or a log.</p>
     </div>
   </div>`;
 }
@@ -99,7 +149,7 @@ function App() {
   if (auth.state === "pending") {
     return html`<div class="boot"><${Loading} label="Signing in to Studio" /></div>`;
   }
-  if (auth.state === "signed_out") return html`<${SignedOut} reason=${auth.reason} />`;
+  if (auth.state === "signed_out") return html`<${SignedOut} reason=${auth.reason} onSignedIn=${setAuth} />`;
   return html`<${SignedIn} instanceId=${auth.instanceId} onSignedOut=${signOut} />`;
 }
 

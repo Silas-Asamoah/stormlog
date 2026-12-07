@@ -1171,7 +1171,9 @@ def _assert_rows_served_without(studio: Served, huge: str) -> None:
 # --- End to end: `stormlog studio <fixture>` as a subprocess -----------------------------
 
 
-_LAUNCH = re.compile(r"Open (http://127\.0\.0\.1:([0-9]+))/#/auth\?t=([A-Za-z0-9_-]+)")
+_LAUNCH = re.compile(
+    r"Direct (http://127\.0\.0\.1:([0-9]+))/#/auth\?t=([A-Za-z0-9_-]+)"
+)
 
 
 def _lines(stream: Any, sink: queue.Queue[str]) -> None:

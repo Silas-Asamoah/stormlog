@@ -80,6 +80,22 @@ export async function signIn() {
   }
 }
 
+// Signs in with the short code Studio prints beside the plain address.
+// Resolves to {state: "signed_in", instanceId} or throws the StudioError
+// (code_invalid with details.attempts_left, or code_locked).
+export async function signInWithCode(code) {
+  const session = await api("session", {}, { body: { code } });
+  setSessionToken(session.session_token);
+  store(session.session_token, session.instance_id);
+  return { state: "signed_in", instanceId: session.instance_id };
+}
+
+// Formats typed input as XXXX-XXXX: uppercase, dash after four.
+export function formatCode(text) {
+  const kept = text.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 8);
+  return kept.length > 4 ? `${kept.slice(0, 4)}-${kept.slice(4)}` : kept;
+}
+
 function errorReason(error) {
   if (error instanceof StudioError) return error.code;
   return "unexpected";
@@ -88,7 +104,8 @@ function errorReason(error) {
 export const SIGNED_OUT_MESSAGES = {
   missing_bootstrap: "This sign-in link has no token.",
   bootstrap_invalid: "This sign-in link was already used or has expired. Links work once, for 10 minutes.",
-  no_session: "This browser has no Studio session yet.",
+  code_locked: "Too many wrong codes, so every code was voided.",
+  no_session: "Type the code Studio printed when it started.",
   restarted: "Studio restarted, so the saved session ended.",
   unauthorized: "The session ended. Sessions expire after 12 hours without a request.",
   disconnected: "Studio is not answering at this address.",
