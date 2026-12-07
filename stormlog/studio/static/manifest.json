@@ -11,6 +11,9 @@
     "auth.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
+    "charts.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
     "filters.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
@@ -21,6 +24,15 @@
       "content_type": "text/javascript; charset=utf-8"
     },
     "router.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "shell.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "styles.css": {
+      "content_type": "text/css; charset=utf-8"
+    },
+    "ui.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
     "vendor/LICENSE-htm.txt": {
