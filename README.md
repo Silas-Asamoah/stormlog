@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Silas-Asamoah/stormlog/main/docs/stormlog-logo.png" alt="Stormlog logo" width="96">
+</p>
+
 <h1 align="center">Stormlog</h1>
 
 <h3 align="center">
