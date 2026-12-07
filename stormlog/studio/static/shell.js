@@ -9,7 +9,7 @@ import { Banner, Button, Icon, Select } from "./ui.js";
 
 const INVESTIGATE = [
   { view: "requests", label: "Requests", icon: "requests" },
-  { view: "compare", label: "Comparison", icon: "compare" },
+  { view: "compare", label: "Compare", icon: "compare" },
   { view: "sources", label: "Sources", icon: "sources" },
   { view: "export", label: "Export", icon: "export" },
 ];
@@ -113,6 +113,24 @@ export function Shell({ route, server, connection, children }) {
     mainRef.current?.querySelector("h1")?.focus({ preventScroll: false });
   }, [viewKey]);
 
+  // The phone Operate menu is a <details>: close it on an outside tap or Escape.
+  useEffect(() => {
+    const close = (event) => {
+      const open = document.querySelector(".nav-more[open]");
+      if (!open) return;
+      if (event.type === "keydown" ? event.key === "Escape" : !open.contains(event.target)) {
+        open.removeAttribute("open");
+        if (event.type === "keydown") open.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, []);
+
   const carry = new URLSearchParams(route.query);
   carry.delete("baseline");
   carry.delete("tab");
@@ -125,9 +143,7 @@ export function Shell({ route, server, connection, children }) {
     <div class="app">
       <aside class="sidebar" aria-label="Studio">
         <a class="brand" href="#/workspace" aria-label="Stormlog Studio, workspace">
-          <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
-            <path d="M11.5 1.5 4 11h5l-1.5 7.5L15 9h-5z" />
-          </svg>
+          <img class="brand-mark" src="/static/logo.png" alt="" width="22" height="22" />
           <span class="brand-name">Stormlog</span>
           <span class="brand-product">Studio</span>
         </a>
@@ -145,6 +161,22 @@ export function Shell({ route, server, connection, children }) {
               icon=${item.icon}
             >${item.label}</${NavLink}>`,
           )}
+          <details class="nav-more" key=${`more:${route.view}:${route.sub || ""}`}>
+            <summary class=${`nav-link ${route.view === "preview" ? "is-active" : ""}`} aria-label="Operate previews">
+              <${Icon} name="configure" />
+              <span>Operate</span>
+            </summary>
+            <div class="nav-more-sheet">
+              <p class="nav-group">Operate <span class="nav-group-note">preview</span></p>
+              ${OPERATE.map(
+                (item) => html`<${NavLink}
+                  href=${buildHash("preview", path ? { artifact: path } : {}, item.sub)}
+                  active=${route.view === "preview" && route.sub === item.sub}
+                  icon=${item.icon}
+                >${item.label}</${NavLink}>`,
+              )}
+            </div>
+          </details>
         </nav>
         <div class="sidebar-foot">
           <${ConnectionBadge} connection=${connection} />
@@ -153,6 +185,7 @@ export function Shell({ route, server, connection, children }) {
       </aside>
       <div class="frame">
         <header class="topbar">
+          <a class="topbar-mark" href="#/workspace" aria-label="Stormlog Studio, workspace"><img src="/static/logo.png" alt="" width="24" height="24" /></a>
           <${ArtifactPicker} path=${path} />
           ${session &&
           html`<p class="topbar-meta">
@@ -163,7 +196,7 @@ export function Shell({ route, server, connection, children }) {
           </p>`}
           <div class="topbar-actions">
             ${path && status !== "failed" && route.view !== "export" &&
-            html`<${Button} variant="primary" icon="export" onClick=${() => navigate("export", carry)}>Export selection</${Button}>`}
+            html`<${Button} variant="primary" icon="export" onClick=${() => navigate("export", carry)}>Export filtered requests</${Button}>`}
           </div>
         </header>
         ${connection !== "connected" &&

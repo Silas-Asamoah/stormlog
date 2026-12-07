@@ -26,6 +26,9 @@
     "inspector.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
+    "logo.png": {
+      "content_type": "image/png"
+    },
     "main.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
