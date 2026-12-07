@@ -2,11 +2,13 @@
 
 Runs only where Playwright for Python and a Chrome or Chromium it can
 launch are installed (``pip install playwright``, then either an installed
-Google Chrome or ``playwright install chromium``); skipped otherwise.
+Google Chrome or ``playwright install chromium``); skipped otherwise,
+unless ``STORMLOG_REQUIRE_BROWSER=1`` makes a missing browser a failure.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
@@ -24,7 +26,12 @@ import pytest
 
 from tests.studio.conftest import StandardArtifacts
 
-sync_api = pytest.importorskip("playwright.sync_api")
+# CI sets this so a missing browser fails instead of passing as a skip.
+REQUIRED = os.environ.get("STORMLOG_REQUIRE_BROWSER") == "1"
+if REQUIRED:
+    import playwright.sync_api as sync_api
+else:
+    sync_api = pytest.importorskip("playwright.sync_api")
 
 REPO = Path(__file__).resolve().parents[2]
 WAIT_MS = 20_000
@@ -95,7 +102,10 @@ def browser() -> Iterator[Any]:
             except sync_api.Error:
                 continue
         if launched is None:
-            pytest.skip("no Chrome or Chromium that Playwright can launch")
+            reason = "no Chrome or Chromium that Playwright can launch"
+            if REQUIRED:
+                pytest.fail(reason)
+            pytest.skip(reason)
         yield launched
         launched.close()
 
@@ -185,6 +195,14 @@ def test_investigate_an_artifact_from_the_direct_link(
     _expect(inspector.locator("p.mono.wrap")).to_have_text(request_id)
     _expect(inspector).to_contain_text("End to end")
     _expect(inspector).to_contain_text("After first token")
+
+    # Export request saves that one original line, byte for byte.
+    with page.expect_download() as saving:
+        inspector.get_by_role("button", name="Export request").click()
+    saved = saving.value
+    assert saved.suggested_filename == f"{request_id}.jsonl"
+    record = json.loads(Path(saved.path()).read_text(encoding="utf-8"))
+    assert record["request_id"] == request_id
 
     artifact = quote("mixed.jsonl", safe="")
     page.goto(f"{studio['open']}/#/compare?artifact={artifact}")

@@ -137,12 +137,12 @@ export async function ticketUrl(route, params = {}) {
 }
 
 // Starts a ticketed download without leaving the page.
-export async function download(route, params = {}) {
+export async function download(route, params = {}, filename = "") {
   const url = await ticketUrl(route, params);
   const link = document.createElement("a");
   link.href = url;
   link.rel = "noopener";
-  link.download = "";
+  link.download = filename;
   document.body.append(link);
   link.click();
   link.remove();

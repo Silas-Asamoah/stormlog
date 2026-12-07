@@ -3,7 +3,7 @@
 // (`in_selection: false`) and the inspector keeps showing it.
 
 import { html, useEffect, useState } from "./vendor/preact-htm.js";
-import { api, ticketUrl } from "./api.js";
+import { api, download, ticketUrl } from "./api.js";
 import { useResource } from "./hooks.js";
 import { buildQuery } from "./router.js";
 import {
@@ -36,6 +36,38 @@ function TimingBar({ ttft, e2e }) {
   </div>`;
 }
 
+// Opens one original line in a new tab through a single-use ticket. The tab
+// opens first, inside the click, so pop-up blockers allow it.
+async function openLine(path, line, sha256) {
+  const tab = window.open("about:blank", "_blank");
+  try {
+    const url = await ticketUrl("artifact/line", { artifact: path, line, sha256 });
+    if (tab) {
+      tab.opener = null;
+      tab.location.href = url;
+    }
+  } catch (error) {
+    tab?.close();
+    throw error;
+  }
+}
+
+// The selected request's original line, byte for byte, as a one-line JSONL
+// file. Line and SHA-256 pin it: a changed file fails instead of saving.
+function RequestActions({ path, row }) {
+  const [error, setError] = useState(null);
+  const run = (action) => () => {
+    setError(null);
+    action().catch(setError);
+  };
+  const params = { artifact: path, line: row.line, sha256: row.line_sha256 };
+  return html`<div class="inspector-actions">
+    <${Button} variant="ghost" icon="external" onClick=${run(() => openLine(path, row.line, row.line_sha256))}>Open JSONL</${Button}>
+    <${Button} icon="export" onClick=${run(() => download("artifact/line", params, `${row.request_id}.jsonl`))}>Export request</${Button}>
+    ${error && html`<p class="field-error" role="alert">${error.message}</p>`}
+  </div>`;
+}
+
 function RawLine({ path, line, sha256, label }) {
   const [state, setState] = useState({ text: null, error: null, loading: false });
   useEffect(() => setState({ text: null, error: null, loading: false }), [path, line]);
@@ -56,19 +88,7 @@ function RawLine({ path, line, sha256, label }) {
       setState({ text: null, error, loading: false });
     }
   };
-  const openTab = async () => {
-    const tab = window.open("about:blank", "_blank");
-    try {
-      const url = await ticketUrl("artifact/line", { artifact: path, line, sha256 });
-      if (tab) {
-        tab.opener = null;
-        tab.location.href = url;
-      }
-    } catch (error) {
-      tab?.close();
-      setState((s) => ({ ...s, error }));
-    }
-  };
+  const openTab = () => openLine(path, line, sha256).catch((error) => setState((s) => ({ ...s, error })));
   return html`<div class="raw">
     <div class="raw-actions">
       ${state.text == null
@@ -178,6 +198,7 @@ export function Inspector({ path, gen, filters, selected, origin }) {
         ${record?.concurrency != null ? ` · concurrency ${record.concurrency}` : ""}
         ${row.http_status != null ? ` · HTTP ${row.http_status}` : ""}
       </p>
+      <${RequestActions} path=${path} row=${row} />
       ${!inSelection &&
       html`<${Banner} tone="warn" icon="pin" title="Pinned outside the selection">The current filters or replay position leave this request out. It stays here until you pick another.</${Banner}>`}
     </header>

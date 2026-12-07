@@ -164,11 +164,11 @@ test("formatCode uppercases, drops separators and adds the dash", () => {
   assert.equal(auth.formatCode(""), "");
 });
 
-test("histogramEdges are round, start at zero and cover the maximum", () => {
-  assert.deepEqual(charts.histogramEdges(901.9), [0, 200, 400, 600, 800, 1000]);
+test("histogramEdges are round, start at zero and leave the slowest to the tail", () => {
+  assert.deepEqual(charts.histogramEdges(901.9), [0, 200, 400, 600, 800]);
   const edges = charts.histogramEdges(1347);
   assert.equal(edges[0], 0);
-  assert.ok(edges[edges.length - 1] >= 1347);
+  assert.ok(edges[edges.length - 1] < 1347, "the maximum lands in the open tail bin");
   assert.deepEqual(charts.histogramEdges(0), [0, 1]);
   assert.deepEqual(charts.histogramEdges(null), [0, 1]);
 });

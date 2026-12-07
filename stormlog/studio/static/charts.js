@@ -107,13 +107,15 @@ export function LatencyScatter({
 
 // Bins as real buttons: each sets the API's `latency` filter to the bin's
 // exact edges. Pressing the active bin clears it.
-// Round histogram edges from 0 to past `maxMs`, about five bins wide, so
-// bins read as 0–250, 250–500, ... A value at or past the last edge lands
-// in the open tail bin the server counts as `above`.
-export function histogramEdges(maxMs, count = 6) {
+// Round histogram edges from 0 up to below `maxMs`, so bins read as
+// 0–200, 200–400, ... The top tick is dropped: values past the last edge
+// land in the open tail bin the server counts as `above`, which then always
+// holds the slowest requests instead of sitting empty.
+export function histogramEdges(maxMs, count = 7) {
   if (!(maxMs > 0)) return [0, 1];
   const ticks = niceTicks(maxMs, count);
-  return ticks.length > 1 ? ticks : [0, ticks[0] || 1];
+  if (ticks.length < 2) return [0, ticks[0] || 1];
+  return ticks.length > 3 && ticks[ticks.length - 1] >= maxMs ? ticks.slice(0, -1) : ticks;
 }
 
 function edgeText(ms) {
