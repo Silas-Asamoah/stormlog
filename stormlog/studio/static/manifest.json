@@ -38,7 +38,16 @@
     "ui.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
+    "view-compare.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-export.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
     "view-requests.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-sources.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
     "view-workspace.js": {
