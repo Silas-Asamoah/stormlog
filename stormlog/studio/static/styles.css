@@ -29,11 +29,11 @@
   --info-line: #27406a;
   --font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: "SF Mono", SFMono-Regular, ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
-  --step--1: 0.6875rem;
-  --step-0: 0.8125rem;
-  --step-1: 0.9375rem;
-  --step-2: 1.125rem;
-  --step-3: 1.5rem;
+  --step--1: 0.75rem;
+  --step-0: 0.875rem;
+  --step-1: 1rem;
+  --step-2: 1.1875rem;
+  --step-3: 1.625rem;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -1327,7 +1327,7 @@ select:disabled {
 .axis,
 .axis-title {
   fill: var(--text-3);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
 }
 
 .pt {
@@ -1444,7 +1444,7 @@ select:disabled {
 .bin-count {
   margin-bottom: 4px;
   color: var(--text-2);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
@@ -1455,7 +1455,7 @@ select:disabled {
   left: 50%;
   transform: translateX(-50%);
   color: var(--text-3);
-  font: 10px var(--mono);
+  font: 11px var(--mono);
   white-space: nowrap;
 }
 
@@ -1864,7 +1864,7 @@ select:disabled {
   border-radius: var(--radius);
   background: var(--bg);
   color: var(--text-2);
-  font: 11px / 1.55 var(--mono);
+  font: 12px / 1.55 var(--mono);
   white-space: pre;
 }
 
@@ -1939,7 +1939,7 @@ select:disabled {
 
 .formula {
   color: var(--text-2);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .collector {
