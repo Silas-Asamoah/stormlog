@@ -92,7 +92,10 @@ def studio(
 
 
 @pytest.fixture(scope="module")
-def browser() -> Iterator[Any]:
+def browser(studio: dict[str, str]) -> Iterator[Any]:
+    # After `studio`: building its fixtures calls asyncio.run(), which fails
+    # once Playwright's sync API has an event loop running.
+    del studio
     with sync_api.sync_playwright() as playwright:
         launched = None
         for options in ({"channel": "chrome"}, {}):
