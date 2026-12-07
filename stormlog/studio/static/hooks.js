@@ -66,7 +66,9 @@ export function useResource(key, route, params, { pollMs, onPending, scope = nul
     error: sameScope ? state.error : null,
     loading: state.loading,
     pending: state.pending || null,
-    stale: sameScope && state.loading && state.data != null,
+    // Data from another key is stale too: the effect that starts loading runs
+    // after the first render with the new key.
+    stale: sameScope && state.data != null && (state.loading || state.key !== key),
     reload,
   };
 }

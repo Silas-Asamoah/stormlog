@@ -107,14 +107,34 @@ export function LatencyScatter({
 
 // Bins as real buttons: each sets the API's `latency` filter to the bin's
 // exact edges. Pressing the active bin clears it.
-export function Histogram({ bins, below = 0, above = 0, activeLatency = null, onPick, unit = "ms", height = 150 }) {
-  const max = Math.max(...bins.map((bin) => bin.count), 1);
-  const last = bins.length - 1;
+// Round histogram edges from 0 to past `maxMs`, about five bins wide, so
+// bins read as 0–250, 250–500, ... A value at or past the last edge lands
+// in the open tail bin the server counts as `above`.
+export function histogramEdges(maxMs, count = 6) {
+  if (!(maxMs > 0)) return [0, 1];
+  const ticks = niceTicks(maxMs, count);
+  return ticks.length > 1 ? ticks : [0, ticks[0] || 1];
+}
+
+function edgeText(ms) {
+  return Number.isInteger(ms) ? fmtNumber(ms, 0).replace(/,/g, "") : fmtMs(ms);
+}
+
+// Bins from the distribution route plus the open tail (`above`), each a
+// button that sets its exact latency filter. Counts sit above the bars and
+// each bin's range below it.
+export function Histogram({ bins, above = 0, metric, activeLatency = null, onPick, unit = "ms", height = 150 }) {
+  const last = bins[bins.length - 1];
+  const all = last
+    ? [...bins, { lower_ms: last.upper_ms, upper_ms: null, count: above, latency: `${metric}:${last.upper_ms}:` }]
+    : bins;
+  const max = Math.max(...all.map((bin) => bin.count), 1);
   return html`<div class="histogram" style=${{ "--hist-h": `${height}px` }}>
     <div class="bins" role="group" aria-label="Latency bins">
-      ${bins.map((bin, index) => {
+      ${all.map((bin) => {
         const pressed = activeLatency === bin.latency;
-        const label = `${fmtMs(bin.lower_ms)} to ${fmtMs(bin.upper_ms)} ${unit}: ${fmtCount(bin.count)} requests`;
+        const range = bin.upper_ms == null ? `${edgeText(bin.lower_ms)}+` : `${edgeText(bin.lower_ms)}–${edgeText(bin.upper_ms)}`;
+        const label = `${bin.upper_ms == null ? `${edgeText(bin.lower_ms)} ${unit} and above` : `${range} ${unit}`}: ${fmtCount(bin.count)} requests`;
         return html`<button
           type="button"
           class="bin"
@@ -123,14 +143,12 @@ export function Histogram({ bins, below = 0, above = 0, activeLatency = null, on
           title=${label}
           onClick=${() => onPick(pressed ? null : bin.latency)}
         >
+          <span class="bin-count">${fmtCount(bin.count)}</span>
           <span class="bar" style=${{ height: `${(bin.count / max) * 100}%` }}></span>
-          ${(index === 0 || index === last || index === Math.floor(last / 2)) &&
-          html`<span class="bin-label">${fmtMs(index === last ? bin.upper_ms : bin.lower_ms)}</span>`}
+          <span class="bin-label">${range}</span>
         </button>`;
       })}
     </div>
-    ${(below > 0 || above > 0) &&
-    html`<p class="chart-note">${below > 0 ? `${fmtCount(below)} below the first bin. ` : ""}${above > 0 ? `${fmtCount(above)} above the last bin.` : ""}</p>`}
   </div>`;
 }
 

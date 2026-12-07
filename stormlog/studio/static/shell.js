@@ -205,7 +205,13 @@ export function Shell({ route, server, connection, children }) {
           <code>stormlog studio</code> again.
         </${Banner}></div>`}
         ${path && route.view !== "workspace" && route.view !== "preview" && html`<${IndexBanner} artifactDoc=${artifactDoc} />`}
-        <main id="main" ref=${mainRef} tabindex="-1">${children}</main>
+        <main id="main" ref=${mainRef} tabindex="-1">
+          ${children}
+          <footer class="app-footer">
+            <span>Stormlog · client timings retain their original scope</span>
+            <a href="https://github.com/Silas-Asamoah/stormlog/issues/227" target="_blank" rel="noreferrer">Implementation issue #227</a>
+          </footer>
+        </main>
       </div>
     </div>
   </${ArtifactContext.Provider}>`;

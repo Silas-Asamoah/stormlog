@@ -9,6 +9,7 @@ const router = await import(`${STATIC}/router.js`);
 const api = await import(`${STATIC}/api.js`);
 const charts = await import(`${STATIC}/charts.js`);
 const preview = await import(`${STATIC}/view-preview.js`);
+const auth = await import(`${STATIC}/auth.js`);
 
 test("missing values stay null, never zero", () => {
   for (const fn of [format.fmtMs, format.fmtCount, format.fmtPercent, format.fmtRate, format.fmtBytes]) {
@@ -153,4 +154,21 @@ test("the catalog's current value reads the summary at the metric's key", async 
   assert.match(ttft.sub, /n=115/);
   assert.equal(currentValue(summary, { key: "server.ttft", unit: "ms", status: "not_indexed" }), null);
   assert.equal(currentValue(summary, { key: "request.gaps", unit: "ms", status: "indexed" }), null);
+});
+
+test("formatCode uppercases, drops separators and adds the dash", () => {
+  assert.equal(auth.formatCode("k7qm4xd2"), "K7QM-4XD2");
+  assert.equal(auth.formatCode(" k7 qm-4x d2 extra"), "K7QM-4XD2");
+  assert.equal(auth.formatCode("k7q"), "K7Q");
+  assert.equal(auth.formatCode("k7qm"), "K7QM");
+  assert.equal(auth.formatCode(""), "");
+});
+
+test("histogramEdges are round, start at zero and cover the maximum", () => {
+  assert.deepEqual(charts.histogramEdges(901.9), [0, 200, 400, 600, 800, 1000]);
+  const edges = charts.histogramEdges(1347);
+  assert.equal(edges[0], 0);
+  assert.ok(edges[edges.length - 1] >= 1347);
+  assert.deepEqual(charts.histogramEdges(0), [0, 1]);
+  assert.deepEqual(charts.histogramEdges(null), [0, 1]);
 });

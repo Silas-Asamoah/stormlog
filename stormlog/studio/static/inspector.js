@@ -117,8 +117,8 @@ function Gaps({ path, row, gaps }) {
   return html`<div class="gaps">
     <${KeyValue}
       rows=${[
-        ["p50 / p95", html`${fmtMs(gaps.p50) ?? "—"} / ${fmtMs(gaps.p95) ?? "—"} ms`],
-        ["Max", html`<${Value} text=${fmtMs(gaps.max)} unit="ms" />`],
+        ["p50 / max", html`${fmtMs(gaps.p50) ?? "—"} / ${fmtMs(gaps.max) ?? "—"} ms`],
+        ["p95", html`<${Value} text=${fmtMs(gaps.p95)} unit="ms" />`],
         ["Gaps", fmtCount(gaps.n)],
       ]}
     />
@@ -132,7 +132,7 @@ function Gaps({ path, row, gaps }) {
     html`<${Button} variant="ghost" onClick=${loadAll} disabled=${loading}>${loading ? "Loading gaps…" : `Load all ${fmtCount(gaps.n)} gaps`}</${Button}>`}
     ${error && html`<p class="field-error" role="alert">${error.message}</p>`}
     <details class="gap-list">
-      <summary>List ${fmtCount(shown.length)} gap values</summary>
+      <summary>Show all ${fmtCount(shown.length)} gap values</summary>
       <ol class="mono">${shown.slice(0, 20000).map((value) => html`<li>${value == null ? "not a number" : fmtMs(value)}</li>`)}</ol>
     </details>
   </div>`;
@@ -195,6 +195,7 @@ export function Inspector({ path, gen, filters, selected, origin }) {
         rows=${[
           ["End to end", html`<${ClientValue} value=${client["client.e2e"]} />`, "strong"],
           ["Time to first token", html`<${ClientValue} value=${client["client.ttft"]} />`, "accent"],
+          ["After first token", html`<${Value} text=${client["client.e2e"]?.value_ms != null && client["client.ttft"]?.value_ms != null ? fmtMs(client["client.e2e"].value_ms - client["client.ttft"].value_ms) : null} unit="ms" reason=${row.stream ? null : "no_streamed_responses"} />`],
           ["First response chunk", html`<${Value} text=${fmtMs(row.first_chunk_latency_ms)} unit="ms" reason=${row.stream ? null : "no_streamed_responses"} />`],
           ["Time per output token", html`<${ClientValue} value=${client["client.tpot"]} />`],
           ["E2E from intended", html`<${ClientValue} value=${client["client.e2e_from_intended"]} />`],
@@ -217,6 +218,7 @@ export function Inspector({ path, gen, filters, selected, origin }) {
           ["Prompt / target", html`${fmtCount(row.prompt_tokens) ?? "—"} / ${fmtCount(record?.target_input_tokens) ?? "—"}`],
           ["Prompt count source", tokenSourceLabel(row.prompt_token_source), row.prompt_token_source === "server_usage" ? null : "warn"],
           ["Output / target", html`${fmtCount(row.output_tokens) ?? "—"} / ${fmtCount(record?.target_output_tokens) ?? "—"}`],
+          ["Total tokens", fmtCount(record?.total_tokens) ?? "—"],
           ["Output count source", tokenSourceLabel(row.output_token_source), row.output_token_source === "server_usage" ? null : "warn"],
           ["Exact output flag", row.output_token_exact == null ? "Unavailable" : String(row.output_token_exact)],
           ["Chunks", fmtCount(row.chunk_count) ?? "—"],

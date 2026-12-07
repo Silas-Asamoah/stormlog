@@ -46,10 +46,10 @@ import {
   StatusBadge,
   Value,
 } from "./ui.js";
-import { Histogram, LatencyScatter } from "./charts.js";
+import { Histogram, histogramEdges, LatencyScatter } from "./charts.js";
 import { Inspector } from "./inspector.js";
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 25;
 
 const Y_METRICS = [
   { value: "client.e2e", label: "E2E" },
@@ -58,14 +58,22 @@ const Y_METRICS = [
 ];
 
 const SORTS = {
-  request_id: "Request",
+  request_id: "Request / case",
   status: "Status",
-  started_at: "Start",
-  "client.ttft": "TTFT",
-  "client.e2e": "E2E",
-  first_chunk: "First chunk",
-  output_tokens: "Output",
+  started_at: "Start, s",
+  "client.ttft": "TTFT, ms",
+  "client.e2e": "E2E, ms",
+  first_chunk: "First chunk, ms",
+  output_tokens: "Output, tok",
 };
+
+// The table's Sort menu: the orders people reach for most.
+const SORT_MENU = [
+  { value: "client.e2e:desc", label: "E2E ↓" },
+  { value: "client.ttft:desc", label: "TTFT ↓" },
+  { value: "started_at:asc", label: "Started ↑" },
+  { value: "output_tokens:desc", label: "Output tokens ↓" },
+];
 
 export function selectionKey(requestId, line) {
   return requestId ? `${requestId}@${line ?? ""}` : null;
@@ -170,7 +178,7 @@ function Toolbar({ query, cases, statusesSeen, update }) {
 
 // ---------- scope line ----------
 
-function ScopeLine({ query, selection, update }) {
+function ScopeLine({ query, selection, counts, recorded, update }) {
   const windowValue = parseWindowMs(query.get("window_ms"));
   const latency = parseLatency(query.get("latency"));
   const completedBy = query.get("completed_by_ms");
@@ -179,10 +187,11 @@ function ScopeLine({ query, selection, update }) {
   return html`<div class="scope-line" aria-live="polite">
     <p>
       ${selection
-        ? html`<strong>${fmtCount(selection.size)}</strong> ${selection.size === 1 ? "request" : "requests"} in selection`
+        ? html`<strong>${fmtCount(selection.size)}</strong>${recorded != null ? ` of ${fmtCount(recorded)} recorded requests` : ` ${selection.size === 1 ? "request" : "requests"} in selection`}`
         : html`<span class="subtle">Counting…</span>`}
-      <span class="sep" aria-hidden="true">·</span>${phase === "all" ? "all phases" : `${phase} phase`}
-      ${selection && html`<span class="sep" aria-hidden="true">·</span>${plural(selection.pooled_cases, "case")}${selection.pooled_cases > 1 ? " pooled" : ""}`}
+      <span class="sep" aria-hidden="true">·</span>${phase === "all" ? "all phases" : phase}
+      ${counts && html`<span class="sep" aria-hidden="true">·</span><span class=${counts.failed > 0 ? "tone-bad-text" : ""}>${fmtCount(counts.failed)} failed</span>`}
+      ${selection && selection.pooled_cases > 1 && html`<span class="sep" aria-hidden="true">·</span>${plural(selection.pooled_cases, "case")} pooled`}
     </p>
     <div class="scope-chips">
       ${windowValue &&
@@ -236,11 +245,11 @@ function Metrics({ summary, catalog }) {
     <${Metric}
       label="Requests"
       text=${fmtCount(counts.offered)}
-      detail=${`${fmtCount(counts.successful)} ok · ${fmtCount(counts.failed)} failed${counts.timed_out ? ` · ${fmtCount(counts.timed_out)} timed out` : ""}`}
+      detail=${`${fmtCount(counts.successful)} successful · ${fmtCount(counts.failed)} failed${counts.timed_out ? ` · ${fmtCount(counts.timed_out)} timed out` : ""}`}
       title=${traceTitle(catalog, "counts.offered")}
     />
     <${Metric}
-      label="Failure share"
+      label="Failure rate"
       text=${fmtPercent(failure.share)}
       unit="%"
       reason=${failure.reason}
@@ -267,23 +276,23 @@ function Metrics({ summary, catalog }) {
       title=${traceTitle(catalog, "client.e2e")}
     />
     <${Metric}
-      label="Output rate"
+      label="Reported output rate"
       text=${out.known > 0 ? fmtRate(throughput?.output_tokens_per_second) : null}
       unit="tok/s"
       reason=${out.known === 0 ? "no_output_tokens" : throughput ? (throughput.output_tokens_per_second == null ? "no_rate_interval" : null) : selection.rate.reason}
       detail=${out.known > 0 && throughput && throughput.interval_seconds != null
-        ? `${String(throughput.interval_kind).replace(/_/g, " ")} · ${fmtNumber(throughput.interval_seconds, 2)} s${out.partial ? " · partial counts" : ""}`
+        ? `${fmtCount(out.known)}/${fmtCount(out.eligible)} counts · ${fmtNumber(throughput.interval_seconds, 1)} s`
         : null}
       title=${traceTitle(catalog, "throughput.output_tokens_per_second")}
     />
     <${Metric}
-      label="Known output counts"
-      text=${out.eligible ? `${fmtCount(out.known)}` : null}
+      label="Exact output counts"
+      text=${out.eligible ? `${fmtCount(out.exact)}` : null}
       unit=${out.eligible ? `/ ${fmtCount(out.eligible)}` : null}
       reason=${out.eligible ? null : "no_successful_requests"}
-      detail=${out.eligible ? `${fmtCount(out.exact)} flagged exact${sources ? ` · ${sources}` : ""}` : null}
+      detail=${out.eligible ? `Source flag · ${fmtCount(out.eligible - out.known)} missing` : null}
       tone=${out.partial ? "warn" : null}
-      title=${traceTitle(catalog, "tokens.output.known")}
+      title=${[traceTitle(catalog, "tokens.output.exact"), sources].filter(Boolean).join("\n")}
     />
   </dl>`;
 }
@@ -371,8 +380,16 @@ function Plots({ path, gen, query, filters, selected, spanMs, playheadMs, update
   const points = useResource(gen ? `points:${gen}:${buildQuery(pointsParams)}` : null, "artifact/points", pointsParams, { scope: path });
   const distFilters = { ...filters };
   delete distFilters.latency;
-  const distParams = { artifact: path, ...distFilters, metric: distMetric, bins: 24 };
-  const dist = useResource(gen ? `dist:${gen}:${buildQuery(distParams)}` : null, "artifact/distribution", distParams, { scope: path });
+  // One bin first, for the range; then round edges over it (0–250, 250–500, …).
+  const rangeParams = { artifact: path, ...distFilters, metric: distMetric, bins: 1 };
+  const range = useResource(gen ? `range:${gen}:${buildQuery(rangeParams)}` : null, "artifact/distribution", rangeParams, { scope: path });
+  const rangeBin = range.data?.bins?.[0];
+  // Edges from a stale range would fetch the wrong bins; keep the last good ones.
+  const lastEdges = useRef(null);
+  if (range.data && !range.stale) lastEdges.current = histogramEdges(rangeBin?.upper_ms ?? 0).join(",");
+  const edges = lastEdges.current;
+  const distParams = { artifact: path, ...distFilters, metric: distMetric, edges };
+  const dist = useResource(gen && edges ? `dist:${gen}:${buildQuery(distParams)}` : null, "artifact/distribution", distParams, { scope: path });
   const latency = parseLatency(query.get("latency"));
   const doc = points.data;
   const label = Y_METRICS.find((m) => m.value === y)?.label || y;
@@ -409,21 +426,21 @@ function Plots({ path, gen, query, filters, selected, spanMs, playheadMs, update
     </${Panel}>
     <${Panel}
       title=${`${METRIC_LABELS[distMetric]} distribution`}
-      meta=${dist.data ? `n=${fmtCount(dist.data.denominator.with_value)} before the latency filter` : null}
+      meta=${dist.data ? `${fmtCount(dist.data.denominator.with_value)} before latency filter · ms` : null}
     >
-      <div class=${`panel-body ${dist.stale ? "is-stale" : ""}`}>
-        ${dist.error
-          ? html`<${ErrorState} error=${dist.error} onRetry=${dist.reload} />`
+      <div class=${`panel-body ${dist.stale || range.stale ? "is-stale" : ""}`}>
+        ${dist.error || range.error
+          ? html`<${ErrorState} error=${dist.error || range.error} onRetry=${dist.error ? dist.reload : range.reload} />`
           : dist.data
             ? dist.data.denominator.with_value
               ? html`<${Histogram}
                   bins=${dist.data.bins}
-                  below=${dist.data.below}
                   above=${dist.data.above}
+                  metric=${distMetric}
                   activeLatency=${latency ? query.get("latency") : null}
                   onPick=${(value) => update({ latency: value })}
                 />
-                <p class="chart-note">Click a bin to filter every view to it; click it again to clear. ms, half-open bins. ${dist.data.denominator.without_value ? `${fmtCount(dist.data.denominator.without_value)} requests have no value.` : ""}</p>`
+                <p class="chart-note">Click a bin to filter requests. Includes errors. Bins are half-open; click again to clear.${dist.data.denominator.without_value ? ` ${fmtCount(dist.data.denominator.without_value)} requests have no value.` : ""}</p>`
               : html`<${EmptyState} title="No values">No request in this selection has a ${METRIC_LABELS[distMetric]} value.</${EmptyState}>`
             : html`<${Skeleton} lines=${5} class="chart-skeleton" />`}
       </div>
@@ -572,11 +589,25 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
     }
   };
 
+  const menuValue = `${sort}:${order}`;
+  const menu = SORT_MENU.some((o) => o.value === menuValue) ? SORT_MENU : [...SORT_MENU, { value: menuValue, label: `${SORTS[sort] || sort} ${order === "desc" ? "↓" : "↑"}` }];
   return html`<${Panel}
     title="Requests"
-    meta=${page.data ? `${fmtCount(total)} in selection` : null}
+    meta=${page.data ? `/ ${fmtCount(total)}` : null}
     class="table-panel"
-    actions=${page.data?.generation_moved && html`<span class="badge tone-info">Index moved on</span>`}
+    actions=${html`
+      ${page.data?.generation_moved && html`<span class="badge tone-info">Index moved on</span>`}
+      <label class="inline-field"><span>Sort</span>
+        <${Select}
+          aria-label="Sort requests"
+          value=${menuValue}
+          onChange=${(value) => {
+            const [column, direction] = value.split(":");
+            update({ sort: column, order: direction }, { resetSelection: false });
+          }}
+          options=${menu}
+        />
+      </label>`}
   >
     ${notice && html`<${Banner} tone="warn">${notice}</${Banner}>`}
     ${page.error && page.error.code !== "cursor_mismatch"
@@ -591,14 +622,13 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
                 <${SortHeader} column="started_at" sort=${sort} order=${order} onSort=${onSort} num />
                 <${SortHeader} column="client.ttft" sort=${sort} order=${order} onSort=${onSort} num />
                 <${SortHeader} column="client.e2e" sort=${sort} order=${order} onSort=${onSort} num />
-                <${SortHeader} column="first_chunk" sort=${sort} order=${order} onSort=${onSort} num />
                 <${SortHeader} column="output_tokens" sort=${sort} order=${order} onSort=${onSort} num />
                 <th scope="col">Count source</th>
               </tr>
             </thead>
             <tbody ref=${tbody} onKeyDown=${onKeyDown}>
               ${!page.data &&
-              Array.from({ length: 8 }, () => html`<tr class="skeleton-row"><td colspan="8"><${Skeleton} lines=${1} /></td></tr>`)}
+              Array.from({ length: 8 }, () => html`<tr class="skeleton-row"><td colspan="7"><${Skeleton} lines=${1} /></td></tr>`)}
               ${rows.map((row) => {
                 const key = selectionKey(row.request_id, row.line);
                 const isSelected = key === selectedKey;
@@ -615,9 +645,8 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
                   <td class="num mono">${fmtSeconds(row.start_ms, 3)}</td>
                   <td class="num mono"><${Value} text=${fmtMs(ttft?.value_ms)} missing="—" inline /></td>
                   <td class="num mono"><${Value} text=${fmtMs(e2e?.value_ms)} missing="—" inline /></td>
-                  <td class="num mono"><${Value} text=${fmtMs(row.first_chunk_latency_ms)} missing="—" inline /></td>
                   <td class="num mono"><${Value} text=${fmtCount(row.output_tokens)} missing="—" inline /></td>
-                  <td class=${row.output_token_source === "server_usage" ? "" : "tone-warn-text"}>${tokenSourceLabel(row.output_token_source)}</td>
+                  <td class=${row.output_token_source === "server_usage" ? "" : row.output_token_source === "unknown" || !row.output_token_source ? "subtle" : "tone-warn-text"}>${tokenSourceLabel(row.output_token_source)}</td>
                 </tr>`;
               })}
             </tbody>
@@ -628,10 +657,10 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
           </${EmptyState}>`}
         </div>`}
     <footer class="pager">
-      <span class="subtle">${total ? `${fmtCount(startIndex + 1)}–${fmtCount(startIndex + rows.length)} of ${fmtCount(total)}` : "0 requests"}</span>
+      <span class="subtle">${total ? `${fmtCount(startIndex + 1)}–${fmtCount(startIndex + rows.length)} of ${fmtCount(total)} · ${PAGE_SIZE} per page` : "0 requests"}</span>
       <div class="pager-buttons">
-        <${Button} variant="ghost" icon="chevronLeft" disabled=${cursors.length <= 1} onClick=${() => setCursors((c) => c.slice(0, -1))}>Previous</${Button}>
-        <${Button} variant="ghost" iconEnd="chevronRight" disabled=${!page.data?.next_cursor} onClick=${() => setCursors((c) => [...c, page.data.next_cursor])}>Next</${Button}>
+        <${Button} icon="chevronLeft" disabled=${cursors.length <= 1} onClick=${() => setCursors((c) => c.slice(0, -1))}>Previous</${Button}>
+        <${Button} iconEnd="chevronRight" disabled=${!page.data?.next_cursor} onClick=${() => setCursors((c) => [...c, page.data.next_cursor])}>Next</${Button}>
       </div>
     </footer>
   </${Panel}>`;
@@ -689,12 +718,19 @@ export function RequestsView({ route }) {
     <header class="page-head">
       <div>
         <h1 tabindex="-1">Requests</h1>
-        <p class="page-sub mono">${path}</p>
+        <p class="page-sub"><span class="mono">${path}</span>${[
+          session?.config?.model,
+          cases.length ? plural(cases.length, "case") : null,
+          spanMs ? `${fmtNumber(spanMs / 1000, 1)} s artifact span` : null,
+          session?.session_id,
+        ]
+          .filter(Boolean)
+          .map((part) => html`<span class="sep" aria-hidden="true">·</span><span>${part}</span>`)}</p>
       </div>
       ${s?.selection?.whole_case && html`<span class="badge tone-neutral">Whole case: ${s.selection.whole_case}</span>`}
     </header>
     ${!unsupported && html`<${Toolbar} query=${query} cases=${cases} statusesSeen=${statusesSeen} update=${update} />
-      <${ScopeLine} query=${query} selection=${s?.selection} update=${update} />`}
+      <${ScopeLine} query=${query} selection=${s?.selection} counts=${s?.counts} recorded=${artifactDoc?.index?.requests ?? null} update=${update} />`}
     ${unsupported
       ? html`<${EmptyState} icon="alert" title="Nothing to investigate in this artifact">
           The banner above says why Studio cannot index it. <a href=${`#/sources?artifact=${encodeURIComponent(path)}`}>Sources</a> still lists what it holds.
