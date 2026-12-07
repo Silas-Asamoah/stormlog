@@ -26,6 +26,9 @@
     "inspector.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
+    "preview-data.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
     "router.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
@@ -42,6 +45,9 @@
       "content_type": "text/javascript; charset=utf-8"
     },
     "view-export.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-preview.js": {
       "content_type": "text/javascript; charset=utf-8"
     },
     "view-requests.js": {
