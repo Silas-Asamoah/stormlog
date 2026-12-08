@@ -165,9 +165,12 @@ So the analyses that judge the hidden gap by its size measure how far it grows
 above a baseline, not the gap itself: the hidden-gap spike and drift
 classifiers, the gap-ratio breach in the TUI's distributed diagnostics, and
 collective-memory attribution. The baseline is a rank's first sample in which
-the process holds allocator memory, as the CUDA context arrives with the first
+the process holds allocator memory, clamped at zero so a non-atomic counter read
+cannot produce a negative baseline, as the CUDA context arrives with the first
 allocation. Memory that another process takes on the GPU during the capture
-still counts as growth.
+still counts as growth. Captures where the process never reserves framework
+allocator memory (`allocator_reserved_bytes == 0` throughout) have no baseline
+and are excluded from hidden-gap growth rules.
 
 ## Collector health metadata
 

@@ -20,7 +20,11 @@ except ImportError:  # pragma: no cover - phase package may land in another slic
         return first or second
 
 
-from .gap_analysis import from_hidden_gap_baseline, hidden_gap_bytes
+from .gap_analysis import (
+    from_hidden_gap_baseline,
+    hidden_gap_baseline_bytes,
+    hidden_gap_bytes,
+)
 from .telemetry import TelemetryEventLike
 
 _COLLECTIVE_TOKENS = (
@@ -301,7 +305,7 @@ def _detect_rank_spikes(
     if positive_gaps.size < config.min_samples_per_rank:
         return []
 
-    baseline = cast(int, hidden_gap_bytes(gap_events[0]))
+    baseline = hidden_gap_baseline_bytes(gap_events[0])
     spikes: list[_RankSpike] = []
     for sample_index, event in enumerate(gap_events):
         gap = cast(int, hidden_gap_bytes(event))

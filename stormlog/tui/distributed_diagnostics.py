@@ -20,6 +20,7 @@ from stormlog.derived_fields import fragmentation_unavailable_reason
 from stormlog.gap_analysis import (
     analyze_hidden_memory_gaps,
     from_hidden_gap_baseline,
+    hidden_gap_baseline_bytes,
     hidden_gap_bytes,
 )
 
@@ -1642,7 +1643,7 @@ def _append_gap_ratio_candidates(
     )
     if not samples:
         return None
-    baseline = cast(int, hidden_gap_bytes(samples[0]))
+    baseline = hidden_gap_baseline_bytes(samples[0])
     for event in samples:
         growth = cast(int, hidden_gap_bytes(event)) - baseline
         growth_ratio = growth / cast(int, event.device_total_bytes)

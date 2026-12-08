@@ -402,6 +402,76 @@ class TestSharedGpu:
         analyzer = MemoryAnalyzer()
         assert analyzer.analyze_memory_gaps(events) == []
 
+    def test_negative_baseline_sample_does_not_inflate_gap_growth(self) -> None:
+        """A negative baseline reading (non-atomic free) clamps to zero."""
+        events = []
+        alloc = 2_000_000_000
+        reserved = 2_500_000_000
+        for i in range(15):
+            # First sample sees device_used < reserved by 2 GiB due to an async free.
+            device_used = reserved - 2 * 1024**3 if i == 0 else reserved + 16 * 1024**2
+            events.append(_make_event(i, alloc, reserved, device_used))
+
+        assert MemoryAnalyzer().analyze_memory_gaps(events) == []
+
+    def test_fragmentation_is_detected_even_when_device_used_is_missing(self) -> None:
+        """Fragmentation depends on allocator split blocks, not device_used_bytes."""
+        events = []
+        for i in range(10):
+            reserved = 3_000_000_000
+            events.append(
+                TelemetryEvent(
+                    schema_version=SCHEMA_VERSION_V4,
+                    session_id="frag-partial-device",
+                    timestamp_ns=1_700_000_000_000_000_000 + i * 100_000_000,
+                    event_type="sample",
+                    collector="stormlog.cuda_tracker",
+                    sampling_interval_ms=100,
+                    pid=1,
+                    host="test",
+                    device_id=0,
+                    allocator_allocated_bytes=1_000_000_000,
+                    allocator_reserved_bytes=reserved,
+                    allocator_active_bytes=1_000_000_000,
+                    allocator_inactive_bytes=int(reserved * 0.45),
+                    allocator_change_bytes=0,
+                    device_used_bytes=None,
+                    device_free_bytes=None,
+                    device_total_bytes=16 * 1024**3,
+                    context=None,
+                    metadata={
+                        "collector_partial_fields": [
+                            "device_used_bytes",
+                            "device_free_bytes",
+                        ],
+                        "memory_capabilities": {
+                            "backend": "cuda",
+                            "telemetry_collector": "stormlog.cuda_tracker",
+                            "sampling_source": "torch.cuda.memory_allocated/reserved",
+                            "supports_allocator_allocated": True,
+                            "supports_allocator_reserved": True,
+                            "supports_allocator_active": True,
+                            "supports_allocator_inactive": True,
+                            "supports_device_used": True,
+                            "supports_device_free": True,
+                            "supports_device_total": True,
+                            "supports_native_allocator_history": True,
+                            "supports_fragmentation_analysis": True,
+                            "supports_allocator_attribution": True,
+                            "supports_bounded_profiling": True,
+                        },
+                    },
+                )
+            )
+
+        findings = MemoryAnalyzer().analyze_memory_gaps(events)
+        frag_findings = [
+            f for f in findings if f.classification == "fragmentation_like"
+        ]
+        assert len(frag_findings) == 1
+        assert frag_findings[0].evidence["avg_gap_bytes"] is None
+        assert frag_findings[0].evidence["avg_fragmentation_ratio"] >= 0.4
+
 
 # ---------------------------------------------------------------------------
 # Edge cases

@@ -559,3 +559,28 @@ def test_collective_attribution_finds_growth_on_a_shared_gpu() -> None:
 
     assert len(results) == 2
     assert {result.rank for result in results} == {0, 1}
+
+
+def test_collective_attribution_clamps_negative_baseline_to_zero() -> None:
+    """A negative first gap (non-atomic free) must not inflate subsequent growth."""
+    events: list[TelemetryEventV2] = []
+    for rank in (0, 1):
+        for sample_index in range(12):
+            reserved = 2_000_000_000
+            if sample_index == 0:
+                used = reserved - 1_000_000_000
+            elif sample_index == 6:
+                used = reserved + 32 * 1024**2
+            else:
+                used = reserved + (sample_index % 2) * 1024**2
+            events.append(
+                _make_event(
+                    timestamp_ns=BASE_NS + sample_index * STEP_NS + rank * 2_000_000,
+                    rank=rank,
+                    world_size=2,
+                    allocator_reserved=reserved,
+                    device_used=used,
+                )
+            )
+
+    assert attribute_collective_memory(events) == []

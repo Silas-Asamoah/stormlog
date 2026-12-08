@@ -28,6 +28,16 @@ def hidden_gap_bytes(event: TelemetryEventLike) -> int | None:
     return event.device_used_bytes - event.allocator_reserved_bytes
 
 
+def hidden_gap_baseline_bytes(event: TelemetryEventLike) -> int:
+    """Non-negative baseline hidden gap for a baseline event.
+
+    Clamped at zero so a transient negative reading from non-atomic
+    allocator vs. device counter reads cannot inflate subsequent growth.
+    """
+    gap = hidden_gap_bytes(event)
+    return max(0, gap) if gap is not None else 0
+
+
 def from_hidden_gap_baseline(events: Sequence[EventT]) -> list[EventT]:
     """Return the events with a hidden gap, from the baseline on.
 
@@ -76,25 +86,35 @@ def analyze_hidden_memory_gaps(
     the allocator's split blocks, inside reserved memory and not in the gap,
     so it runs either way.
     """
+    sample_events = [
+        event for event in events if str(event.event_type).strip().lower() == "sample"
+    ]
     usable_events = from_hidden_gap_baseline(
         [
             event
-            for event in events
-            if str(event.event_type).strip().lower() == "sample"
-            and event.device_total_bytes is not None
-            and event.device_total_bytes > 0
+            for event in sample_events
+            if event.device_total_bytes is not None and event.device_total_bytes > 0
         ]
     )
-    if len(usable_events) < 3:
-        return []
     gaps = [float(cast(int, hidden_gap_bytes(event))) for event in usable_events]
+    frag_candidates = [
+        event for event in sample_events if (event.allocator_reserved_bytes or 0) > 0
+    ]
+
+    if len(usable_events) < 3 and len(frag_candidates) < 3:
+        return []
 
     _LOGGER.debug(
-        "Running hidden-memory gap classifiers on %d samples", len(usable_events)
+        "Running hidden-memory gap classifiers on %d gap samples (%d allocator samples)",
+        len(usable_events),
+        len(frag_candidates),
     )
 
     findings: List[GapFinding] = []
-    if _gap_growth_ratio(usable_events, gaps) >= thresholds["gap_ratio_threshold"]:
+    if (
+        len(usable_events) >= 3
+        and _gap_growth_ratio(usable_events, gaps) >= thresholds["gap_ratio_threshold"]
+    ):
         findings.extend(
             _detect_gap_transient_spikes(
                 events=usable_events,
@@ -115,15 +135,16 @@ def analyze_hidden_memory_gaps(
                 phase_resolver=phase_resolver,
             )
         )
-    findings.extend(
-        _detect_gap_fragmentation_pattern(
-            events=usable_events,
-            gaps=gaps,
-            fragmentation_threshold=thresholds["gap_fragmentation_ratio"],
-            remediation=remediation_by_classification.get("fragmentation_like", []),
-            phase_resolver=phase_resolver,
+    if len(frag_candidates) >= 3:
+        findings.extend(
+            _detect_gap_fragmentation_pattern(
+                events=frag_candidates,
+                gaps=gaps,
+                fragmentation_threshold=thresholds["gap_fragmentation_ratio"],
+                remediation=remediation_by_classification.get("fragmentation_like", []),
+                phase_resolver=phase_resolver,
+            )
         )
-    )
 
     severity_order = {"critical": 0, "warning": 1, "info": 2}
     findings.sort(
@@ -140,9 +161,10 @@ def analyze_hidden_memory_gaps(
 def _gap_growth_ratio(
     events: Sequence[TelemetryEventLike], gaps: Sequence[float]
 ) -> float:
-    """The gap's largest growth above its first value, as a share of the device."""
+    """The gap's largest growth above its baseline, as a share of the device."""
+    baseline = max(0.0, gaps[0])
     return max(
-        (gap - gaps[0]) / cast(int, event.device_total_bytes)
+        (gap - baseline) / cast(int, event.device_total_bytes)
         for event, gap in zip(events, gaps)
     )
 
@@ -294,7 +316,7 @@ def _detect_gap_fragmentation_pattern(
             evidence={
                 "avg_fragmentation_ratio": round(avg_frag, 4),
                 "max_fragmentation_ratio": round(max_frag, 4),
-                "avg_gap_bytes": round(float(np.mean(gaps)), 1),
+                "avg_gap_bytes": round(float(np.mean(gaps)), 1) if gaps else None,
                 "sample_count": len(frag_ratios),
             },
             description=(

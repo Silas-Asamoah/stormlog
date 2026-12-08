@@ -462,6 +462,35 @@ def test_hidden_gap_growth_after_the_first_allocation_is_a_breach() -> None:
     assert "grew by 6.0%" in indicators["earliest"].details
 
 
+def test_negative_baseline_gap_does_not_trigger_false_gap_ratio_breach() -> None:
+    """A negative baseline reading clamps to zero so normal samples do not breach."""
+    total = 10_000
+    events = [
+        _make_event(
+            timestamp=1.0,
+            rank=0,
+            world_size=1,
+            allocated=1_500,
+            reserved=2_000,
+            used=1_000,  # gap = -1_000 (non-atomic free)
+            total=total,
+        ),
+        _make_event(
+            timestamp=2.0,
+            rank=0,
+            world_size=1,
+            allocated=1_500,
+            reserved=2_000,
+            used=2_100,  # gap = +100 (1% of device, well under 5% threshold)
+            total=total,
+        ),
+    ]
+    model = build_distributed_model(events)
+
+    assert model.indicators == []
+    assert not any(row.has_anomaly for row in model.rows)
+
+
 def test_build_distributed_model_surfaces_collective_attribution_signals() -> None:
     events: list[TelemetryEvent] = []
     for rank in (0, 1):
