@@ -649,3 +649,130 @@ def test_mps_total_falls_back_to_physical_memory_without_a_recommendation(
     collectors.validate_device_memory_sample(
         result.sample, capabilities, partial_fields=result.partial_fields
     )
+
+
+def test_mps_without_physical_or_recommended_total_omits_partial_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When capacity is unsupported, total/free are None and not marked partial."""
+    gib = 1024**3
+    used_4g = 4 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(
+        collectors, "_detect_physical_unified_memory_bytes", lambda: None
+    )
+
+    import torch.mps as torch_mps
+
+    monkeypatch.delattr(torch_mps, "recommended_max_memory", raising=False)
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_4g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_4g, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    capabilities = collector.capabilities()
+    result = collector.sample_with_diagnostics()
+
+    assert capabilities.supports_device_total is False
+    assert capabilities.supports_device_free is False
+    assert result.sample is not None
+    assert result.sample.total_bytes is None
+    assert result.sample.free_bytes is None
+    assert result.partial_fields == ()
+    assert result.errors == {}
+    collectors.validate_device_memory_sample(
+        result.sample, capabilities, partial_fields=result.partial_fields
+    )
+
+
+def test_mps_reports_diagnostic_when_recommendation_is_below_usage_without_physical_ram(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported physical RAM + soft recommendation below usage marks partial with errors."""
+    gib = 1024**3
+    soft_rec_32g = 32 * gib
+    used_38g = 38 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(
+        collectors, "_detect_physical_unified_memory_bytes", lambda: None
+    )
+
+    import torch.mps as torch_mps
+
+    monkeypatch.setattr(
+        torch_mps, "recommended_max_memory", lambda: soft_rec_32g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: used_38g, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: used_38g, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    capabilities = collector.capabilities()
+    result = collector.sample_with_diagnostics()
+
+    assert capabilities.supports_device_total is True
+    assert capabilities.supports_device_free is True
+    assert result.sample is not None
+    assert result.sample.total_bytes is None
+    assert result.sample.free_bytes is None
+    assert result.partial_fields == ("device_total_bytes", "device_free_bytes")
+    assert "recommended_max_memory" in result.errors["device_total_bytes"]
+    assert "recommended_max_memory" in result.errors["device_free_bytes"]
+    collectors.validate_device_memory_sample(
+        result.sample, capabilities, partial_fields=result.partial_fields
+    )
+
+
+def test_mps_caches_physical_unified_memory_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Physical unified memory is detected once per MPS collector instance."""
+    gib = 1024**3
+    detect_calls = 0
+
+    def _detect() -> int:
+        nonlocal detect_calls
+        detect_calls += 1
+        return 48 * gib
+
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="mps"),
+    )
+    monkeypatch.setattr(collectors, "_detect_physical_unified_memory_bytes", _detect)
+
+    import torch.mps as torch_mps
+
+    monkeypatch.setattr(
+        torch_mps, "recommended_max_memory", lambda: 32 * gib, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "current_allocated_memory", lambda: 2 * gib, raising=False
+    )
+    monkeypatch.setattr(
+        torch_mps, "driver_allocated_memory", lambda: 3 * gib, raising=False
+    )
+
+    collector = collectors.MPSDeviceCollector("mps")
+    _ = collector.capabilities()
+    _ = collector.sample_with_diagnostics()
+    _ = collector.sample_with_diagnostics()
+
+    assert detect_calls == 1
