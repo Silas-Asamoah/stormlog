@@ -1426,6 +1426,14 @@ select:disabled {
   cursor: pointer;
 }
 
+.bin .bar-track {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  min-height: 0;
+}
+
 .bin .bar {
   display: block;
   width: 100%;
@@ -1462,9 +1470,16 @@ select:disabled {
   bottom: -19px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-3);
   font: 11px var(--mono);
   white-space: nowrap;
+}
+
+.band-point {
+  fill: var(--accent);
 }
 
 .inspector-actions {

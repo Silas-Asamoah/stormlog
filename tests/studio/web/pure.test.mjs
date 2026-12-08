@@ -123,6 +123,9 @@ test("nice ticks cover the range with round steps", () => {
   assert.deepEqual(charts.niceTicks(880), [0, 500, 1000]);
   assert.deepEqual(charts.niceTicks(1.56), [0, 0.5, 1, 1.5, 2]);
   assert.deepEqual(charts.niceTicks(0), [0]);
+  // Subnormal nextafter(0, inf) from all-zero selections must terminate cleanly.
+  assert.deepEqual(charts.niceTicks(Number.MIN_VALUE, 7), [0, Number.MIN_VALUE]);
+  assert.deepEqual(charts.histogramEdges(Number.MIN_VALUE, 7), [0, Number.MIN_VALUE]);
 });
 
 test("the configure preview validates and builds a real CLI command", () => {

@@ -11,10 +11,15 @@ import { fmtBytes, fmtCount, fmtMs, fmtNumber, fmtSeconds, statusLabel } from ".
 export function niceTicks(max, count = 4) {
   if (!(max > 0) || !Number.isFinite(max)) return [0];
   const raw = max / count;
+  if (!(raw > 0) || !Number.isFinite(raw)) return [0, max];
   const power = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= raw) || raw;
+  if (!(step > 0) || !Number.isFinite(step)) return [0, max];
   const ticks = [];
-  for (let value = 0; value <= max + step * 1e-9; value += step) ticks.push(Number(value.toPrecision(12)));
+  const cap = Math.max(count * 4, 32);
+  for (let value = 0; value <= max + step * 1e-9 && ticks.length < cap; value += step) {
+    ticks.push(Number(value.toPrecision(12)));
+  }
   if (ticks[ticks.length - 1] < max) ticks.push(Number((ticks[ticks.length - 1] + step).toPrecision(12)));
   return ticks;
 }
@@ -48,8 +53,12 @@ export function LatencyScatter({
   const xScale = xMax < 2000 ? 1 : 1000;
   const xSuffix = xScale === 1 ? "ms" : "s";
   const xTicks = niceTicks(xMax / xScale, 5).filter((t) => t * xScale <= xMax * 1.0001);
-  const sx = (ms) => PAD.left + (ms / xMax) * plotW;
-  const sy = (value) => PAD.top + plotH - (value / yMax) * plotH;
+  const sx = (ms) => PAD.left + (Math.max(0, Math.min(ms, xMax)) / xMax) * plotW;
+  const sy = (value) => PAD.top + plotH - (Math.max(0, Math.min(value, yMax)) / yMax) * plotH;
+  const hasPlayhead = typeof playheadMs === "number" && Number.isFinite(playheadMs);
+  const bandStart = window ? Math.max(0, Math.min(window.startMs, xMax)) : null;
+  const bandEnd = window ? Math.max(0, Math.min(window.endMs ?? xMax, xMax)) : null;
+  const showBand = window && bandStart != null && bandEnd != null && window.startMs <= xMax && (window.endMs == null || window.endMs >= 0);
 
   // Draw failures last so they stay visible over dense successes, and the
   // selection over everything.
@@ -92,14 +101,14 @@ export function LatencyScatter({
         (tick) => html`<text class="axis" x=${sx(tick * xScale)} y=${height - 6} text-anchor="middle">${fmtNumber(tick, tick % 1 ? 1 : 0)}${xSuffix}</text>`,
       )}
       <text class="axis-title" x=${PAD.left} y=${PAD.top - 1} text-anchor="start">${yLabel}, ${yUnit}</text>
-      ${window &&
-      html`<rect class="window-band" x=${sx(window.startMs)} width=${Math.max(sx(Math.min(window.endMs ?? xMax, xMax)) - sx(window.startMs), 1)} y=${PAD.top} height=${plotH} />`}
+      ${showBand &&
+      html`<rect class="window-band" x=${sx(bandStart)} width=${Math.max(sx(bandEnd) - sx(bandStart), 1)} y=${PAD.top} height=${plotH} />`}
       <g class="points">
         ${ordered.ok.map((point) => circle(point, "pt ok"))}
         ${ordered.bad.map((point) => circle(point, "pt bad"))}
         ${ordered.selected && circle(ordered.selected, `pt selected ${ordered.selected.status === "ok" ? "ok" : "bad"}`)}
       </g>
-      ${playheadMs != null &&
+      ${hasPlayhead &&
       html`<g class="playhead"><line x1=${sx(playheadMs)} x2=${sx(playheadMs)} y1=${PAD.top} y2=${PAD.top + plotH} /></g>`}
     </svg>
   </div>`;
@@ -146,7 +155,7 @@ export function Histogram({ bins, above = 0, metric, activeLatency = null, onPic
           onClick=${() => onPick(pressed ? null : bin.latency)}
         >
           <span class="bin-count">${fmtCount(bin.count)}</span>
-          <span class="bar" style=${{ height: `${(bin.count / max) * 100}%` }}></span>
+          <span class="bar-track"><span class="bar" style=${{ height: `${(bin.count / max) * 100}%` }}></span></span>
           <span class="bin-label">${range}</span>
         </button>`;
       })}
@@ -175,6 +184,7 @@ export function GapBars({ gaps, height = 48 }) {
 const SAMPLE_FIELDS = {
   process_rss_bytes: { label: "Client process RSS", format: fmtBytes },
   device_used_bytes: { label: "Local device memory used", format: fmtBytes },
+  device_total_bytes: { label: "Local device memory total", format: fmtBytes },
   gpu_utilization_percent: { label: "Local GPU utilization", format: (v) => (v == null ? null : `${fmtNumber(v, 0)}%`) },
 };
 
@@ -192,11 +202,11 @@ export function SampleBand({ field, data, height = 120 }) {
   const xMax = Math.max(...xs, 1);
   const top = Math.max(...buckets.map((b) => b.max ?? b.value ?? 0), 1);
   const yTicks = niceTicks(top, 3);
-  const yMax = yTicks[yTicks.length - 1];
+  const yMax = yTicks[yTicks.length - 1] || 1;
   const plotW = Math.max(width - PAD.left - PAD.right, 40);
   const plotH = height - PAD.top - PAD.bottom;
-  const sx = (ms) => PAD.left + (ms / xMax) * plotW;
-  const sy = (v) => PAD.top + plotH - (v / yMax) * plotH;
+  const sx = (ms) => PAD.left + (Math.max(0, Math.min(ms, xMax)) / xMax) * plotW;
+  const sy = (v) => PAD.top + plotH - (Math.max(0, Math.min(v, yMax)) / yMax) * plotH;
   const band = buckets
     .map((b) => `${sx(b.start_ms ?? 0)},${sy(b.max ?? b.value ?? 0)}`)
     .concat([...buckets].reverse().map((b) => `${sx(b.start_ms ?? 0)},${sy(b.min ?? b.value ?? 0)}`))
@@ -209,15 +219,16 @@ export function SampleBand({ field, data, height = 120 }) {
         (tick) => html`<g class="grid"><line x1=${PAD.left} x2=${PAD.left + plotW} y1=${sy(tick)} y2=${sy(tick)} />
           <text x=${PAD.left - 8} y=${sy(tick) + 3} text-anchor="end">${meta.format(tick)}</text></g>`,
       )}
-      <polygon class="band" points=${band} />
-      <polyline class="band-line" points=${line} />
+      ${buckets.length > 1
+        ? html`<polygon class="band" points=${band} /><polyline class="band-line" points=${line} />`
+        : html`<circle class="band-point" cx=${sx(xs[0])} cy=${sy(buckets[0].last ?? buckets[0].value ?? 0)} r="3.5" />`}
     </svg>
     <table class="sr-only">
       <caption>${meta.label}, per bucket</caption>
       <thead><tr><th>Start, s</th><th>Min</th><th>Max</th><th>Last</th></tr></thead>
       <tbody>
         ${buckets.slice(0, 200).map(
-          (b) => html`<tr><td>${fmtSeconds(b.start_ms)}</td><td>${meta.format(b.min ?? b.value)}</td><td>${meta.format(b.max ?? b.value)}</td><td>${meta.format(b.last ?? b.value)}</td></tr>`,
+          (b) => html`<tr><td>${fmtSeconds(b.start_ms) ?? "—"}</td><td>${meta.format(b.min ?? b.value)}</td><td>${meta.format(b.max ?? b.value)}</td><td>${meta.format(b.last ?? b.value)}</td></tr>`,
         )}
       </tbody>
     </table>
