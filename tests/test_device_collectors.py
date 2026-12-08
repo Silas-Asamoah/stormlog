@@ -563,6 +563,62 @@ def test_rocm_collector_reads_hip_once_the_device_has_a_context(
     assert result.sample.total_bytes == 8_000
 
 
+def test_cuda_collector_uses_allocator_presence_when_primary_context_probe_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When _cuda_hasPrimaryContext is unavailable, active allocations prove a context."""
+    collector = _cuda_collector_on(monkeypatch, 0)
+    monkeypatch.setattr(collectors, "_open_nvml_device_memory", lambda _index: None)
+    monkeypatch.setattr(collectors, "_has_cuda_context", lambda _index: None)
+
+    # Without allocations, mem_get_info is still skipped to avoid creating a context.
+    before = collector.sample_with_diagnostics()
+    assert before.sample is not None
+    assert before.sample.used_bytes is None
+    assert before.partial_fields == ("device_used_bytes", "device_free_bytes")
+
+    # Once the process holds allocator memory, mem_get_info is safe to read.
+    monkeypatch.setattr(collectors.torch.cuda, "memory_reserved", lambda _device: 1_024)
+    monkeypatch.setattr(
+        collectors.torch.cuda, "mem_get_info", lambda _index: (7_000, 10_000)
+    )
+    after = collector.sample_with_diagnostics()
+    assert after.sample is not None
+    assert after.partial_fields == ()
+    assert after.sample.used_bytes == 3_000
+    assert after.sample.free_bytes == 7_000
+    assert after.sample.total_bytes == 10_000
+
+
+def test_rocm_collector_reports_hip_context_message_when_unused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unused ROCm device reports a HIP diagnostic without mentioning CUDA or NVML."""
+    monkeypatch.setattr(
+        collectors,
+        "_resolve_device",
+        lambda _device: SimpleNamespace(type="cuda", index=0),
+    )
+    monkeypatch.setattr(collectors, "_has_cuda_context", lambda _index: False)
+    monkeypatch.setattr(collectors.torch.cuda, "memory_allocated", lambda _device: 0)
+    monkeypatch.setattr(collectors.torch.cuda, "memory_reserved", lambda _device: 0)
+    monkeypatch.setattr(collectors.torch.cuda, "memory_stats", lambda _device: {})
+    monkeypatch.setattr(collectors.torch.cuda, "mem_get_info", _no_cuda_memory_query)
+    monkeypatch.setattr(
+        collectors.torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(total_memory=8_000),
+    )
+
+    result = collectors.ROCmDeviceCollector("cuda:0").sample_with_diagnostics()
+
+    assert result.sample is not None
+    assert result.sample.used_bytes is None
+    assert result.sample.total_bytes == 8_000
+    assert "HIP context" in result.errors["device_used_bytes"]
+    assert "NVML" not in result.errors["device_used_bytes"]
+
+
 def test_mps_total_is_physical_memory_when_use_exceeds_the_recommendation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

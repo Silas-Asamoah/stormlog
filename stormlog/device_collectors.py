@@ -339,15 +339,15 @@ def _resolve_device(device: Union[str, int, torch.device, None]) -> torch.device
     return device
 
 
-def _has_cuda_context(device_index: int) -> bool:
-    """Whether this process already holds a CUDA context on the device."""
+def _has_cuda_context(device_index: int) -> Optional[bool]:
+    """Whether this process already holds a CUDA context, or None if unknown."""
     has_primary_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
     if has_primary_context is None:
-        return False
+        return None
     try:
         return bool(has_primary_context(device_index))
     except Exception:
-        return False
+        return None
 
 
 def _open_nvml_device_memory(device_index: int) -> Optional[NvmlDeviceMemory]:
@@ -426,7 +426,12 @@ class CudaDeviceCollector(DeviceMemoryCollector):
 
         partial_fields: list[str] = []
         errors: dict[str, str] = {}
-        used, free, total = self._device_memory(device_index, partial_fields, errors)
+        used, free, total = self._device_memory(
+            device_index,
+            partial_fields,
+            errors,
+            has_allocation=(allocated > 0 or reserved > 0),
+        )
         active: Optional[int] = None
         inactive: Optional[int] = None
         try:
@@ -457,11 +462,18 @@ class CudaDeviceCollector(DeviceMemoryCollector):
         )
 
     def _device_memory(
-        self, device_index: int, partial_fields: list[str], errors: dict[str, str]
+        self,
+        device_index: int,
+        partial_fields: list[str],
+        errors: dict[str, str],
+        *,
+        has_allocation: bool = False,
     ) -> tuple[Optional[int], Optional[int], Optional[int]]:
         """Return the device's used, free and total bytes, None where unread."""
         try:
-            total, free = self._read_device_memory(device_index)
+            total, free = self._read_device_memory(
+                device_index, has_allocation=has_allocation
+            )
         except Exception as exc:
             _mark_partial(
                 partial_fields,
@@ -478,7 +490,15 @@ class CudaDeviceCollector(DeviceMemoryCollector):
             return None, None, None
         return None, None, total
 
-    def _read_device_memory(self, device_index: int) -> tuple[int, int]:
+    def _no_context_error(self, device_index: int) -> str:
+        return (
+            f"cuda:{device_index} has no CUDA context in this process yet, "
+            "and reading its memory without NVML would create one"
+        )
+
+    def _read_device_memory(
+        self, device_index: int, *, has_allocation: bool = False
+    ) -> tuple[int, int]:
         """Return the device's total and free bytes, or raise.
 
         CUDA reads them only through a context on the device, and creates one
@@ -489,11 +509,11 @@ class CudaDeviceCollector(DeviceMemoryCollector):
         nvml_memory = self._nvml_device_memory(device_index)
         if nvml_memory is not None:
             return nvml_memory.read()
-        if not _has_cuda_context(device_index):
-            raise RuntimeError(
-                f"cuda:{device_index} has no CUDA context in this process yet, "
-                "and reading its memory without NVML would create one"
-            )
+        has_context = _has_cuda_context(device_index)
+        if has_context is None:
+            has_context = has_allocation
+        if not has_context:
+            raise RuntimeError(self._no_context_error(device_index))
         raw_free, raw_total = torch.cuda.mem_get_info(device_index)
         total = int(raw_total)
         return total, min(max(int(raw_free), 0), total)
@@ -537,6 +557,12 @@ class ROCmDeviceCollector(CudaDeviceCollector):
     def _nvml_device_memory(self, device_index: int) -> Optional[NvmlDeviceMemory]:
         # NVML knows only NVIDIA devices; HIP reads an AMD device's memory.
         return None
+
+    def _no_context_error(self, device_index: int) -> str:
+        return (
+            f"cuda:{device_index} has no HIP context in this process yet, "
+            "and reading its memory would create one"
+        )
 
     def capabilities(self) -> DeviceMemoryCapabilities:
         return DeviceMemoryCapabilities(

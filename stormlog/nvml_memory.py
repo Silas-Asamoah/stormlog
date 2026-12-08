@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from typing import Any, Optional
+import threading
+from typing import Any, Optional, Sequence
 
 _LIBRARY_NAME = "nvml.dll" if sys.platform == "win32" else "libnvidia-ml.so.1"
 _CUDA_DRIVER_NAME = "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
@@ -19,6 +20,23 @@ _CUDA_SUCCESS = 0
 # NVML names a GPU "GPU-<uuid>" and a MIG instance "MIG-<uuid>"; CUDA gives
 # the bare UUID.
 _UUID_PREFIXES = ("GPU-", "MIG-")
+_NVML_LOAD_LOCK = threading.Lock()
+_NVML_LIBRARY: Optional[Any] = None
+
+
+def _configure_cfunc(
+    fn: Any,
+    *,
+    argtypes: Optional[Sequence[Any]] = None,
+    restype: Any = None,
+) -> None:
+    """Apply ctypes signatures to native functions without breaking test doubles."""
+    if not (hasattr(fn, "argtypes") and hasattr(fn, "restype")):
+        return
+    if argtypes is not None:
+        fn.argtypes = list(argtypes)
+    if restype is not None:
+        fn.restype = restype
 
 
 class _NvmlMemoryV2(ctypes.Structure):
@@ -98,16 +116,29 @@ def cuda_device_uuid(ordinal: int) -> Optional[str]:
     except OSError:
         return None
     # The v2 query names a MIG instance as the CUDA runtime does.
+    cu_init = getattr(library, "cuInit", None)
+    cu_device_get = getattr(library, "cuDeviceGet", None)
     get_uuid = getattr(library, "cuDeviceGetUuid_v2", None)
     if get_uuid is None:
         get_uuid = getattr(library, "cuDeviceGetUuid", None)
-    if get_uuid is None:
+    if cu_init is None or cu_device_get is None or get_uuid is None:
         return None
+    _configure_cfunc(cu_init, argtypes=[ctypes.c_uint], restype=ctypes.c_int)
+    _configure_cfunc(
+        cu_device_get,
+        argtypes=[ctypes.POINTER(ctypes.c_int), ctypes.c_int],
+        restype=ctypes.c_int,
+    )
+    _configure_cfunc(
+        get_uuid,
+        argtypes=[ctypes.POINTER(_CudaUuid), ctypes.c_int],
+        restype=ctypes.c_int,
+    )
     device = ctypes.c_int()
     uuid = _CudaUuid()
-    status = library.cuInit(ctypes.c_uint(0))
+    status = cu_init(ctypes.c_uint(0))
     if status == _CUDA_SUCCESS:
-        status = library.cuDeviceGet(ctypes.byref(device), ctypes.c_int(ordinal))
+        status = cu_device_get(ctypes.byref(device), ctypes.c_int(ordinal))
     if status == _CUDA_SUCCESS:
         status = get_uuid(ctypes.byref(uuid), device)
     if status != _CUDA_SUCCESS:
@@ -124,31 +155,39 @@ def _nvml_names(cuda_uuid: str) -> tuple[str, ...]:
 
 
 def _load_library() -> Optional[Any]:
-    """Load and initialize NVML, or return None when the host cannot.
+    """Load and initialize NVML once per process, or return None when unavailable.
 
     NVML counts its initializations; the library stays initialized for the
     life of the process, as each reader may be used until then.
     """
-    try:
-        library = ctypes.CDLL(_LIBRARY_NAME)
-    except OSError:
-        return None
-    if getattr(library, "nvmlDeviceGetMemoryInfo_v2", None) is None:
-        return None
-    library.nvmlInit_v2.restype = ctypes.c_int
-    library.nvmlDeviceGetHandleByUUID.argtypes = [
-        ctypes.c_char_p,
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    library.nvmlDeviceGetHandleByUUID.restype = ctypes.c_int
-    library.nvmlDeviceGetMemoryInfo_v2.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_NvmlMemoryV2),
-    ]
-    library.nvmlDeviceGetMemoryInfo_v2.restype = ctypes.c_int
-    if library.nvmlInit_v2() != _NVML_SUCCESS:
-        return None
-    return library
+    global _NVML_LIBRARY
+    with _NVML_LOAD_LOCK:
+        if _NVML_LIBRARY is not None:
+            return _NVML_LIBRARY
+        try:
+            library = ctypes.CDLL(_LIBRARY_NAME)
+        except OSError:
+            return None
+        nvml_init = getattr(library, "nvmlInit_v2", None)
+        get_handle = getattr(library, "nvmlDeviceGetHandleByUUID", None)
+        get_memory = getattr(library, "nvmlDeviceGetMemoryInfo_v2", None)
+        if nvml_init is None or get_handle is None or get_memory is None:
+            return None
+        _configure_cfunc(nvml_init, argtypes=[], restype=ctypes.c_int)
+        _configure_cfunc(
+            get_handle,
+            argtypes=[ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)],
+            restype=ctypes.c_int,
+        )
+        _configure_cfunc(
+            get_memory,
+            argtypes=[ctypes.c_void_p, ctypes.POINTER(_NvmlMemoryV2)],
+            restype=ctypes.c_int,
+        )
+        if nvml_init() != _NVML_SUCCESS:
+            return None
+        _NVML_LIBRARY = library
+        return library
 
 
 __all__ = [

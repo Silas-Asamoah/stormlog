@@ -192,3 +192,46 @@ def test_no_driver_uuid_without_the_cuda_driver(
     monkeypatch.setattr(nvml_memory.ctypes, "CDLL", _missing)
 
     assert nvml_memory.cuda_device_uuid(0) is None
+
+
+def test_no_driver_uuid_when_driver_lacks_required_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _IncompleteDriver:
+        def cuDeviceGetUuid_v2(self, _uuid: Any, _device: Any) -> int:
+            return _SUCCESS
+
+    monkeypatch.setattr(nvml_memory.ctypes, "CDLL", lambda _name: _IncompleteDriver())
+
+    assert nvml_memory.cuda_device_uuid(0) is None
+
+
+def test_nvml_library_initializes_once_across_open_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_calls = 0
+
+    class _CountingNvml(_FakeNvml):
+        def nvmlInit_v2(self) -> int:
+            nonlocal init_calls
+            init_calls += 1
+            return _SUCCESS
+
+    fake_nvml = _CountingNvml({"GPU-5f2c": 7, "GPU-9a1b": 8})
+    cdll_calls = 0
+
+    def _fake_cdll(_name: str) -> _CountingNvml:
+        nonlocal cdll_calls
+        cdll_calls += 1
+        return fake_nvml
+
+    monkeypatch.setattr(nvml_memory, "_NVML_LIBRARY", None)
+    monkeypatch.setattr(nvml_memory.ctypes, "CDLL", _fake_cdll)
+
+    first = nvml_memory.open_device_memory("5f2c")
+    second = nvml_memory.open_device_memory("9a1b")
+
+    assert first is not None
+    assert second is not None
+    assert cdll_calls == 1
+    assert init_calls == 1
