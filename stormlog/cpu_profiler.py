@@ -271,7 +271,7 @@ class CPUMemoryTracker:
         # Held across a session check and the sink write that follows it, and
         # while the sink is replaced or closed: a sampler that outlives its
         # session can then never write to a closed sink or to the next one.
-        self._sink_lock = threading.Lock()
+        self._sink_lock = threading.RLock()
         self._session_generation = 0
         self.is_tracking = False
         self._stop_event = threading.Event()
@@ -332,10 +332,11 @@ class CPUMemoryTracker:
             world_size=self.distributed_identity["world_size"],
         )
         self._session_summary = summary
-        if self._telemetry_sink is not None and hasattr(
-            self._telemetry_sink, "start_session"
-        ):
-            self._session_summary = self._telemetry_sink.start_session(summary)
+        with self._sink_lock:
+            if self._telemetry_sink is not None and hasattr(
+                self._telemetry_sink, "start_session"
+            ):
+                self._session_summary = self._telemetry_sink.start_session(summary)
         return self._session_summary
 
     def get_session_summary(self) -> Optional[SessionSummary]:
@@ -374,10 +375,10 @@ class CPUMemoryTracker:
                 self.stats["tracking_start_time"] = time.time()
                 self._history_dropped_events = 0
             self._last_sink_diagnostics = self._empty_sink_diagnostics()
-            self._open_session()
+            session = self._open_session()
             self._tracking_thread = threading.Thread(
                 target=self._tracking_loop,
-                args=(stop_event, generation),
+                args=(stop_event, generation, session.session_id),
                 daemon=True,
             )
             self._tracking_thread.start()
@@ -412,6 +413,7 @@ class CPUMemoryTracker:
         self,
         stop_event: Optional[threading.Event] = None,
         session_generation: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         active_stop_event = self._stop_event if stop_event is None else stop_event
         generation = (
@@ -419,6 +421,13 @@ class CPUMemoryTracker:
             if session_generation is None
             else session_generation
         )
+        active_session_id = session_id
+        if active_session_id is None:
+            active_session_id = (
+                self._open_session().session_id
+                if self._session_summary is None
+                else self._session_summary.session_id
+            )
         last_rss = self._current_rss()
 
         while not active_stop_event.wait(self.sampling_interval):
@@ -428,13 +437,22 @@ class CPUMemoryTracker:
                 logger.debug("Error sampling RSS in tracking loop: %s", exc)
                 continue
 
-            self._record_sample(current_rss, last_rss, generation)
+            self._record_sample(
+                current_rss, last_rss, generation, session_id=active_session_id
+            )
             if generation != self._session_generation:
                 return
             last_rss = current_rss
             self._flush_telemetry_sink(session_generation=generation)
 
-    def _record_sample(self, current_rss: int, last_rss: int, generation: int) -> None:
+    def _record_sample(
+        self,
+        current_rss: int,
+        last_rss: int,
+        generation: int,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
         change = current_rss - last_rss
         is_new_peak = False
         with self._events_lock:
@@ -452,6 +470,7 @@ class CPUMemoryTracker:
                 f"New CPU peak RSS: {self._format_bytes(current_rss)}",
                 rss=current_rss,
                 session_generation=generation,
+                session_id=session_id,
             )
 
         if change > 0:
@@ -461,6 +480,7 @@ class CPUMemoryTracker:
                 f"RSS increased by {self._format_bytes(change)}",
                 rss=current_rss,
                 session_generation=generation,
+                session_id=session_id,
             )
         elif change < 0:
             self._add_event(
@@ -469,6 +489,7 @@ class CPUMemoryTracker:
                 f"RSS decreased by {self._format_bytes(abs(change))}",
                 rss=current_rss,
                 session_generation=generation,
+                session_id=session_id,
             )
 
         self._add_event(
@@ -477,6 +498,7 @@ class CPUMemoryTracker:
             "Collected CPU telemetry sample.",
             rss=current_rss,
             session_generation=generation,
+            session_id=session_id,
         )
 
     def _add_event(
@@ -488,11 +510,24 @@ class CPUMemoryTracker:
         *,
         rss: int | None = None,
         session_generation: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         if self._is_stale(session_generation):
             return
         if rss is None:
             rss = self._current_rss()
+        if self._is_stale(session_generation):
+            return
+        resolved_session_id = session_id
+        if resolved_session_id is None:
+            summary = self._session_summary
+            if summary is not None:
+                resolved_session_id = summary.session_id
+            elif session_generation is not None:
+                # A background sampler must never open a new session on its own.
+                return
+            else:
+                resolved_session_id = self._open_session().session_id
         event = TrackingEvent(
             timestamp=time.time(),
             event_type=event_type,
@@ -500,11 +535,7 @@ class CPUMemoryTracker:
             memory_reserved=rss,
             memory_change=memory_change,
             device_id=-1,
-            session_id=(
-                self._open_session().session_id
-                if self._session_summary is None
-                else self._session_summary.session_id
-            ),
+            session_id=resolved_session_id,
             context=context,
             job_id=self.distributed_identity["job_id"],
             rank=self.distributed_identity["rank"],

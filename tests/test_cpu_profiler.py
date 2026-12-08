@@ -1284,3 +1284,81 @@ def test_a_stale_sampler_never_flushes_the_next_sessions_sink(
         tracker.stop_tracking()
 
     assert stale_sampler not in flushers
+
+
+def test_a_stale_sampler_cannot_open_a_session_during_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale sampler resuming while _session_summary is None never opens a session."""
+    parked = threading.Event()
+    release = threading.Event()
+    stale_done = threading.Event()
+    open_session_threads: list[threading.Thread] = []
+
+    with patch(
+        "stormlog.cpu_profiler.psutil.Process", return_value=_make_mock_process()
+    ):
+        tracker = CPUMemoryTracker(
+            sampling_interval=1.0,
+            telemetry_sink_config=_one_record_sink(tmp_path / "sink"),
+        )
+        orig_open_session = tracker._open_session
+        orig_current_rss = tracker._current_rss
+        orig_ensure_sink = tracker._ensure_telemetry_sink
+
+        def tracking_open_session() -> Any:
+            open_session_threads.append(threading.current_thread())
+            return orig_open_session()
+
+        monkeypatch.setattr(tracker, "_open_session", tracking_open_session)
+
+        tracker.start_tracking()
+        gen1 = tracker._session_generation
+        session1 = tracker.get_session_summary()
+        assert session1 is not None
+
+        def stale_worker() -> None:
+            def parking_rss() -> int:
+                parked.set()
+                release.wait(timeout=5.0)
+                return 1_000_000
+
+            monkeypatch.setattr(tracker, "_current_rss", parking_rss)
+            try:
+                tracker._add_event(
+                    "sample",
+                    0,
+                    "stale sample",
+                    rss=None,
+                    session_generation=gen1,
+                )
+            finally:
+                stale_done.set()
+
+        worker = threading.Thread(target=stale_worker, daemon=True)
+        worker.start()
+        assert parked.wait(timeout=5.0), "stale worker did not park in _add_event"
+        monkeypatch.setattr(tracker, "_current_rss", orig_current_rss)
+
+        tracker.stop_tracking()
+
+        def ensure_sink_while_stale_resumes() -> None:
+            # At this point start_tracking() has cleared _session_summary to None
+            # and has not yet created the new sink or called _open_session().
+            assert tracker._session_summary is None
+            release.set()
+            assert stale_done.wait(timeout=5.0)
+            assert tracker._session_summary is None
+            orig_ensure_sink()
+
+        monkeypatch.setattr(
+            tracker, "_ensure_telemetry_sink", ensure_sink_while_stale_resumes
+        )
+        tracker.start_tracking()
+        worker.join(timeout=5.0)
+        session2 = tracker.get_session_summary()
+        assert session2 is not None
+        assert session2.session_id != session1.session_id
+        tracker.stop_tracking()
+
+    assert worker not in open_session_threads
