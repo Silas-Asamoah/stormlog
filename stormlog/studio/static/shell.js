@@ -36,7 +36,8 @@ function useArtifactDocument(path) {
 }
 
 function NavLink({ href, active, icon, children, badge = null }) {
-  return html`<a class="nav-link" href=${href} aria-current=${active ? "page" : null}>
+  const label = typeof children === "string" ? children : null;
+  return html`<a class="nav-link" href=${href} aria-current=${active ? "page" : null} aria-label=${label} title=${label}>
     <${Icon} name=${icon} />
     <span>${children}</span>
     ${badge && html`<span class="nav-badge">${badge}</span>`}
@@ -138,8 +139,13 @@ export function Shell({ route, server, connection, children }) {
   const session = artifactDoc.data?.session;
   const status = artifactDoc.data?.artifact?.status;
 
+  const skipToMain = (event) => {
+    event.preventDefault();
+    mainRef.current?.focus();
+  };
+
   return html`<${ArtifactContext.Provider} value=${{ path, doc: artifactDoc }}>
-    <a class="skip-link" href="#main">Skip to content</a>
+    <a class="skip-link" href="#main" onClick=${skipToMain}>Skip to content</a>
     <div class="app">
       <aside class="sidebar" aria-label="Studio">
         <a class="brand" href="#/workspace" aria-label="Stormlog Studio, workspace">
@@ -196,7 +202,7 @@ export function Shell({ route, server, connection, children }) {
           </p>`}
           <div class="topbar-actions">
             ${path && status !== "failed" && route.view !== "export" &&
-            html`<${Button} variant="primary" icon="export" onClick=${() => navigate("export", carry)}>Export filtered requests</${Button}>`}
+            html`<${Button} variant="primary" icon="export" aria-label="Export filtered requests" title="Export filtered requests" onClick=${() => navigate("export", carry)}>Export filtered requests</${Button}>`}
           </div>
         </header>
         ${connection !== "connected" &&

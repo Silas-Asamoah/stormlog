@@ -88,22 +88,25 @@ export function Select({ value, onChange, options, ...props }) {
 
 // A radio group drawn as joined buttons; arrow keys move within it.
 export function Segmented({ label, value, onChange, options }) {
+  const activeIndex = options.findIndex((option) => option.value === value);
+  const focusIndex = activeIndex >= 0 ? activeIndex : 0;
   const onKeyDown = (event) => {
-    const index = options.findIndex((option) => option.value === value);
+    if (!options.length) return;
     const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
     if (!step) return;
     event.preventDefault();
-    const next = options[(index + step + options.length) % options.length];
+    const group = event.currentTarget;
+    const next = options[(focusIndex + step + options.length) % options.length];
     onChange(next.value);
-    requestAnimationFrame(() => event.currentTarget.querySelector('[aria-checked="true"]')?.focus());
+    requestAnimationFrame(() => group.querySelector('[aria-checked="true"]')?.focus());
   };
   return html`<div class="segmented" role="radiogroup" aria-label=${label} onKeyDown=${onKeyDown}>
     ${options.map(
-      (option) => html`<button
+      (option, index) => html`<button
         type="button"
         role="radio"
         aria-checked=${option.value === value ? "true" : "false"}
-        tabindex=${option.value === value ? 0 : -1}
+        tabindex=${index === focusIndex ? 0 : -1}
         onClick=${() => onChange(option.value)}
       >${option.label}</button>`,
     )}

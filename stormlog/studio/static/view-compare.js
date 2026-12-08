@@ -129,7 +129,25 @@ export function CompareView({ route }) {
             const out = s.tokens.output;
             return html`<tr class=${isBase ? "is-selected" : ""} key=${row.case_id}>
               <td>
-                <input type="radio" name="baseline" class="radio" checked=${isBase} aria-label=${`Use ${row.case_id} as the baseline`} onClick=${() => setBaseline(row.case_id)} />
+                <input
+                  type="radio"
+                  name="baseline"
+                  class="radio"
+                  checked=${Boolean(isBase)}
+                  aria-label=${`Use ${row.case_id} as the baseline`}
+                  onChange=${() => {
+                    if (!isBase) setBaseline(row.case_id);
+                  }}
+                  onClick=${() => {
+                    if (isBase) setBaseline(row.case_id);
+                  }}
+                  onKeyDown=${(event) => {
+                    if ((event.key === " " || event.key === "Enter") && isBase) {
+                      event.preventDefault();
+                      setBaseline(row.case_id);
+                    }
+                  }}
+                />
               </td>
               <th scope="row">
                 <a class="path-link mono" href=${buildHash("requests", { artifact: path, case: row.case_id })}>${row.case_id}</a>

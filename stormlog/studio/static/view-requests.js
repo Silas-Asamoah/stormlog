@@ -634,7 +634,7 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
                 const isSelected = key === selectedKey;
                 const ttft = row.client["client.ttft"];
                 const e2e = row.client["client.e2e"];
-                return html`<tr class=${isSelected ? "is-selected" : ""} aria-selected=${isSelected ? "true" : "false"} key=${key}>
+                return html`<tr class=${isSelected ? "is-selected" : ""} key=${key}>
                   <td>
                     <button type="button" class="row-select" aria-pressed=${isSelected ? "true" : "false"} aria-label=${`Inspect ${row.request_id}`} onClick=${() => onSelect(row)}>
                       <span class="mono">${shortRequestId(row.request_id)}</span>
