@@ -83,6 +83,8 @@ test("routes round-trip and server routes map to views", () => {
   assert.equal(router.buildHash("requests", { artifact: "a b", case: null, status: ["ok", "error"] }), "#/requests?artifact=a+b&status=ok&status=error");
   assert.equal(router.hashForServerRoute("/requests?artifact=runs%2F042.jsonl"), "#/requests?artifact=runs%2F042.jsonl");
   assert.equal(router.hashForServerRoute("/cases?artifact=x"), "#/compare?artifact=x");
+  assert.equal(router.hashForServerRoute("/preview/live"), "#/preview/live");
+  assert.equal(router.hashForServerRoute("/preview/live?artifact=x"), "#/preview/live?artifact=x");
   assert.equal(router.hashForServerRoute("/nowhere"), "#/workspace");
   assert.equal(router.hashForServerRoute(null), "#/workspace");
   const changed = router.withChanges(new URLSearchParams("a=1&b=2&b=3"), { b: null, c: ["x", "y"] });

@@ -40,11 +40,14 @@ export function buildHash(view, params, sub = "") {
 export function hashForServerRoute(route) {
   if (typeof route !== "string" || !route.startsWith("/")) return "#/workspace";
   const [path, query = ""] = route.split(/\?(.*)/s);
-  const name = path.replace(/^\/+|\/+$/g, "").split("/")[0];
+  const segments = path.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+  const name = segments[0] || "";
+  const sub = segments[1] || "";
   const aliases = { cases: "compare", comparison: "compare", "": "workspace" };
   const view = aliases[name] ?? name;
   if (!VIEWS.includes(view)) return "#/workspace";
-  return query ? `#/${view}?${query}` : `#/${view}`;
+  const base = sub ? `#/${view}/${sub}` : `#/${view}`;
+  return query ? `${base}?${query}` : base;
 }
 
 // Copies `query` with `changes` applied: null removes a key, an array

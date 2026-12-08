@@ -4,7 +4,7 @@ import { html, render, useEffect, useState } from "./vendor/preact-htm.js";
 import { onApiEvent } from "./api.js";
 import { currentInstance, forgetSession, formatCode, signIn, signInWithCode, SIGNED_OUT_MESSAGES } from "./auth.js";
 import { useInterval, useResource, useRoute } from "./hooks.js";
-import { navigate } from "./router.js";
+import { navigate, parseHash } from "./router.js";
 import { NoArtifact, Shell } from "./shell.js";
 import { Button, Loading } from "./ui.js";
 import { WorkspaceView } from "./view-workspace.js";
@@ -62,7 +62,6 @@ function SignedOut({ reason, onSignedIn }) {
             autocapitalize="characters"
             spellcheck="false"
             inputmode="text"
-            maxlength="9"
             placeholder="XXXX-XXXX"
             aria-describedby="signin-help${state.error ? " signin-error" : ""}"
             aria-invalid=${state.error ? "true" : null}
@@ -140,7 +139,26 @@ function SignedIn({ instanceId, onSignedOut }) {
 function App() {
   const [auth, setAuth] = useState({ state: "pending" });
   useEffect(() => {
-    signIn().then(setAuth);
+    let active = true;
+    const run = () => {
+      signIn().then((next) => {
+        if (active) setAuth(next);
+      });
+    };
+    run();
+    // Pasting a new `#/auth?t=...` launch URL into an open tab fires hashchange
+    // without reloading; re-run signIn() so the token is traded and stripped.
+    const onHashChange = () => {
+      if (parseHash(location.hash).view === "auth") {
+        setAuth({ state: "pending" });
+        run();
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      active = false;
+      window.removeEventListener("hashchange", onHashChange);
+    };
   }, []);
   const signOut = (reason) => {
     forgetSession();
