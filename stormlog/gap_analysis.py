@@ -71,6 +71,32 @@ class GapFinding:
     phase_attribution: PhaseAttribution | None = None
 
 
+def _sample_events(events: Sequence[TelemetryEventLike]) -> list[TelemetryEventLike]:
+    return [
+        event for event in events if str(event.event_type).strip().lower() == "sample"
+    ]
+
+
+def _gap_usable_events(
+    sample_events: Sequence[TelemetryEventLike],
+) -> list[TelemetryEventLike]:
+    return from_hidden_gap_baseline(
+        [
+            event
+            for event in sample_events
+            if event.device_total_bytes is not None and event.device_total_bytes > 0
+        ]
+    )
+
+
+def _allocator_fragmentation_events(
+    sample_events: Sequence[TelemetryEventLike],
+) -> list[TelemetryEventLike]:
+    return [
+        event for event in sample_events if (event.allocator_reserved_bytes or 0) > 0
+    ]
+
+
 def analyze_hidden_memory_gaps(
     events: Sequence[TelemetryEventLike],
     thresholds: Mapping[str, float],
@@ -86,20 +112,10 @@ def analyze_hidden_memory_gaps(
     the allocator's split blocks, inside reserved memory and not in the gap,
     so it runs either way.
     """
-    sample_events = [
-        event for event in events if str(event.event_type).strip().lower() == "sample"
-    ]
-    usable_events = from_hidden_gap_baseline(
-        [
-            event
-            for event in sample_events
-            if event.device_total_bytes is not None and event.device_total_bytes > 0
-        ]
-    )
+    sample_events = _sample_events(events)
+    usable_events = _gap_usable_events(sample_events)
     gaps = [float(cast(int, hidden_gap_bytes(event))) for event in usable_events]
-    frag_candidates = [
-        event for event in sample_events if (event.allocator_reserved_bytes or 0) > 0
-    ]
+    frag_candidates = _allocator_fragmentation_events(sample_events)
 
     if len(usable_events) < 3 and len(frag_candidates) < 3:
         return []
