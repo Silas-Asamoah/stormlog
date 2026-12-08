@@ -38,7 +38,8 @@ export function fmtPercent(share, digits = 1) {
 
 export function fmtRate(value) {
   if (!finite(value)) return null;
-  return fmtNumber(value, value < 10 ? 2 : value < 1000 ? 1 : 0);
+  const abs = Math.abs(value);
+  return fmtNumber(value, abs < 10 ? 2 : abs < 1000 ? 1 : 0);
 }
 
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -51,7 +52,7 @@ export function fmtBytes(value) {
     n /= 1024;
     unit += 1;
   }
-  return `${fmtNumber(n, unit === 0 ? 0 : n < 10 ? 2 : 1)} ${BYTE_UNITS[unit]}`;
+  return `${fmtNumber(n, unit === 0 ? 0 : Math.abs(n) < 10 ? 2 : 1)} ${BYTE_UNITS[unit]}`;
 }
 
 // Signed arithmetic difference in percent, for labelled comparisons only.
@@ -64,7 +65,7 @@ export function fmtSignedPercent(value, digits = 1) {
 
 // ns values arrive as decimal strings. Offsets need BigInt, never Number(ns).
 export function nsDeltaMs(ns, originNs) {
-  if (typeof ns !== "string" || typeof originNs !== "string") return null;
+  if (typeof ns !== "string" || typeof originNs !== "string" || !ns.trim() || !originNs.trim()) return null;
   try {
     const delta = BigInt(ns) - BigInt(originNs);
     return Number(delta / 1000n) / 1000;
@@ -74,7 +75,7 @@ export function nsDeltaMs(ns, originNs) {
 }
 
 export function fmtNsTimestamp(ns) {
-  if (typeof ns !== "string") return null;
+  if (typeof ns !== "string" || !ns.trim()) return null;
   try {
     const ms = Number(BigInt(ns) / 1000000n);
     return new Date(ms).toISOString().replace("T", " ").replace("Z", " UTC");
@@ -84,9 +85,10 @@ export function fmtNsTimestamp(ns) {
 }
 
 export function fmtMtime(ns) {
-  if (typeof ns !== "string") return null;
+  if (typeof ns !== "string" || !ns.trim()) return null;
   try {
     const date = new Date(Number(BigInt(ns) / 1000000n));
+    if (Number.isNaN(date.getTime())) return null;
     return date.toLocaleString(LOCALE, {
       year: "numeric",
       month: "short",

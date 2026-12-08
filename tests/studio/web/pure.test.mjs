@@ -41,7 +41,13 @@ test("signed deltas show their sign and a true zero", () => {
 test("ns strings never pass through a float", () => {
   assert.equal(format.nsDeltaMs("1790000012341349999", "1790000000000000000"), 12341.349);
   assert.equal(format.nsDeltaMs(null, "1"), null);
+  assert.equal(format.nsDeltaMs("", "1"), null);
+  assert.equal(format.nsDeltaMs("   ", "1"), null);
   assert.equal(format.nsDeltaMs("x", "1"), null);
+  assert.equal(format.fmtNsTimestamp(""), null);
+  assert.equal(format.fmtMtime(""), null);
+  assert.equal(format.fmtMtime("99999999999999999999999999"), null);
+  assert.equal(format.fmtBytes(-500 * 1024), "-500.0 KiB");
 });
 
 test("labels and reasons are readable", () => {
@@ -55,9 +61,11 @@ test("labels and reasons are readable", () => {
 });
 
 test("filter params repeat repeatable keys and keep the last single value", () => {
-  const query = new URLSearchParams("artifact=a&status=ok&status=error&case=c1&phase=warmup&phase=all&req=r1&q=");
+  const query = new URLSearchParams("artifact=a&status=ok&status=error&case=c1&phase=warmup&phase=all&req=r1&q=&window_membership=overlap");
   assert.deepEqual(filters.filterParams(query), { phase: "all", case: ["c1"], status: ["ok", "error"] });
   assert.deepEqual(filters.filterParams(query, { omit: ["status"] }), { phase: "all", case: ["c1"] });
+  const withWindow = new URLSearchParams("window_ms=0,1000&window_membership=overlap");
+  assert.deepEqual(filters.filterParams(withWindow), { window_ms: "0,1000", window_membership: "overlap" });
 });
 
 test("the default measured phase is not an active filter", () => {
@@ -72,7 +80,14 @@ test("time windows convert seconds to the API's ms pair", () => {
   assert.equal(filters.windowFromSeconds("3", "1"), null);
   assert.equal(filters.windowFromSeconds("-1", "1"), null);
   assert.deepEqual(filters.parseWindowMs("2000,1000000000000"), { startMs: 2000, endMs: null });
+  assert.equal(filters.parseWindowMs(","), null);
+  assert.equal(filters.parseWindowMs("500,"), null);
+  assert.equal(filters.parseWindowMs("500,200"), null);
+  assert.equal(filters.parseWindowMs("-1,200"), null);
   assert.deepEqual(filters.parseLatency("client.e2e:3.5:"), { metric: "client.e2e", minMs: 3.5, maxMs: null });
+  assert.equal(filters.parseLatency("client.e2e:abc:def"), null);
+  assert.equal(filters.parseLatency("client.e2e::"), null);
+  assert.equal(filters.parseLatency("client.e2e:10:5"), null);
 });
 
 test("routes round-trip and server routes map to views", () => {

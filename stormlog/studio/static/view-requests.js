@@ -384,10 +384,12 @@ function Plots({ path, gen, query, filters, selected, spanMs, playheadMs, update
   const rangeParams = { artifact: path, ...distFilters, metric: distMetric, bins: 1 };
   const range = useResource(gen ? `range:${gen}:${buildQuery(rangeParams)}` : null, "artifact/distribution", rangeParams, { scope: path });
   const rangeBin = range.data?.bins?.[0];
-  // Edges from a stale range would fetch the wrong bins; keep the last good ones.
-  const lastEdges = useRef(null);
-  if (range.data && !range.stale) lastEdges.current = histogramEdges(rangeBin?.upper_ms ?? 0).join(",");
-  const edges = lastEdges.current;
+  // Edges from a stale range or a different metric/artifact would fetch the wrong bins.
+  const edgeScope = `${path}:${distMetric}`;
+  const lastEdges = useRef({ scope: null, value: null });
+  if (lastEdges.current.scope !== edgeScope) lastEdges.current = { scope: edgeScope, value: null };
+  if (range.data && !range.stale) lastEdges.current = { scope: edgeScope, value: histogramEdges(rangeBin?.upper_ms ?? 0).join(",") };
+  const edges = lastEdges.current.value;
   const distParams = { artifact: path, ...distFilters, metric: distMetric, edges };
   const dist = useResource(gen && edges ? `dist:${gen}:${buildQuery(distParams)}` : null, "artifact/distribution", distParams, { scope: path });
   const latency = parseLatency(query.get("latency"));
@@ -460,12 +462,23 @@ const SPEEDS = [
 // Replay moves `completed_by_ms`: the server keeps requests that ended by
 // the playhead, so every view shows the run as it stood at that moment.
 // It plays saved records; it does not control a server job.
-function Replay({ query, spanMs, playheadMs, setPlayheadMs, update }) {
+function parseCompletedBy(raw) {
+  if (raw == null || !raw.trim()) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function Replay({ path, query, spanMs, playheadMs, setPlayheadMs, update }) {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState("4");
-  const routeValue = query.get("completed_by_ms");
-  const position = playheadMs ?? (routeValue != null ? Number(routeValue) : spanMs);
+  const routeMs = parseCompletedBy(query.get("completed_by_ms"));
+  const position = playheadMs ?? (routeMs != null ? routeMs : spanMs);
   const lastPush = useRef(0);
+
+  useEffect(() => {
+    setPlaying(false);
+    setPlayheadMs(null);
+  }, [path]);
 
   useInterval(
     () => {
@@ -490,9 +503,10 @@ function Replay({ query, spanMs, playheadMs, setPlayheadMs, update }) {
     if (playing) {
       setPlaying(false);
       if (playheadMs != null) update({ completed_by_ms: String(Math.round(playheadMs)) }, { resetSelection: false });
+      setPlayheadMs(null);
       return;
     }
-    if (position >= spanMs || routeValue == null) setPlayheadMs(0);
+    if (position >= spanMs || routeMs == null) setPlayheadMs(0);
     else setPlayheadMs(position);
     setPlaying(true);
   };
@@ -545,13 +559,23 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
   const order = query.get("order") || (query.get("sort") ? "asc" : "desc");
   const base = { artifact: path, ...filters, sort, order, limit: PAGE_SIZE };
   const baseKey = `${gen}:${buildQuery(base)}`;
-  const [cursors, setCursors] = useState([null]);
+  const [paging, setPaging] = useState({ baseKey, cursors: [null] });
   const [notice, setNotice] = useState(null);
-  useEffect(() => setCursors([null]), [baseKey]);
+  const cursors = paging.baseKey === baseKey ? paging.cursors : [null];
+  const setCursors = (updater) =>
+    setPaging((previous) => {
+      const current = previous.baseKey === baseKey ? previous.cursors : [null];
+      const next = typeof updater === "function" ? updater(current) : updater;
+      return { baseKey, cursors: next };
+    });
   const cursor = cursors[cursors.length - 1];
   const params = { ...base, cursor };
   const page = useResource(gen ? `requests:${baseKey}:${cursor || ""}` : null, "artifact/requests", params, { scope: path });
   const tbody = useRef(null);
+
+  useEffect(() => {
+    setNotice(null);
+  }, [baseKey]);
 
   useEffect(() => {
     if (page.error?.code === "cursor_mismatch") {
@@ -642,7 +666,7 @@ function RequestTable({ path, gen, filters, query, selected, onSelect, update })
                     </button>
                   </td>
                   <td><${StatusBadge} status=${row.status} />${row.http_status && row.status !== "ok" ? html`<span class="row-sub mono">HTTP ${row.http_status}</span>` : null}</td>
-                  <td class="num mono">${fmtSeconds(row.start_ms, 3)}</td>
+                  <td class="num mono">${fmtSeconds(row.start_ms, 3) ?? "—"}</td>
                   <td class="num mono"><${Value} text=${fmtMs(ttft?.value_ms)} missing="—" inline /></td>
                   <td class="num mono"><${Value} text=${fmtMs(e2e?.value_ms)} missing="—" inline /></td>
                   <td class="num mono"><${Value} text=${fmtCount(row.output_tokens)} missing="—" inline /></td>
@@ -701,12 +725,14 @@ export function RequestsView({ route }) {
   }, [session?.ended_at_ns, summary.data?.freshness?.last_record_ns, origin]);
 
   const cases = artifactDoc?.cases || [];
+  const summaryStatuses = summary.data?.counts?.by_status;
   const statusesSeen = useMemo(() => {
     const seen = new Set(["ok"]);
     for (const c of cases) for (const status of Object.keys(c.by_status || {})) seen.add(status);
+    for (const status of Object.keys(summaryStatuses || {})) seen.add(status);
     for (const status of query.getAll("status")) seen.add(status);
     return seen;
-  }, [cases, query.getAll("status").join(",")]);
+  }, [cases, summaryStatuses, query.getAll("status").join(",")]);
 
   const select = (row) => navigate("requests", withChanges(query, { req: row.request_id, line: row.line }), { replace: true });
 
@@ -747,11 +773,11 @@ export function RequestsView({ route }) {
             filters=${filters}
             selected=${selected}
             spanMs=${spanMs}
-            playheadMs=${playheadMs ?? (query.get("completed_by_ms") ? Number(query.get("completed_by_ms")) : null)}
+            playheadMs=${playheadMs ?? parseCompletedBy(query.get("completed_by_ms"))}
             update=${update}
             onSelectPoint=${(point) => select(point)}
           />`}
-          <${Replay} query=${query} spanMs=${spanMs} playheadMs=${playheadMs} setPlayheadMs=${setPlayheadMs} update=${update} />
+          <${Replay} path=${path} query=${query} spanMs=${spanMs} playheadMs=${playheadMs} setPlayheadMs=${setPlayheadMs} update=${update} />
           <div class="investigation">
             ${gen &&
             html`<${RequestTable} path=${path} gen=${gen} filters=${filters} query=${query} selected=${selected} onSelect=${select} update=${update} />`}

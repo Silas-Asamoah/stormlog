@@ -38,10 +38,10 @@ function ScanState({ workspace, onScan, scanning }) {
 export function WorkspaceView({ route }) {
   const { query } = route;
   const kind = query.get("kind") || "";
-  const [text, setText] = useState(query.get("q") || "");
+  const routeQ = query.get("q") || "";
+  const [text, setText] = useState(routeQ);
+  useEffect(() => setText(routeQ), [routeQ]);
   const q = useDebounced(text, 250);
-  const [pages, setPages] = useState([]);
-  const [cursor, setCursor] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState(null);
   const [scanTick, setScanTick] = useState(0);
@@ -50,17 +50,20 @@ export function WorkspaceView({ route }) {
   const workspace = useResource(`workspace:${scanTick}`, "workspace", {}, {
     pollMs: (doc) => (doc?.scan?.running ? 1000 : null),
   });
-  const params = { kind: kind || null, q: q || null, limit: 100, cursor };
   const scanVersion = `${workspace.data?.scan?.scans ?? ""}:${workspace.data?.scan?.finished_at_utc ?? ""}`;
+  const listKey = `${kind}:${q}:${scanVersion}`;
+  const [paging, setPaging] = useState({ key: listKey, cursor: null, items: [] });
+  const cursor = paging.key === listKey ? paging.cursor : null;
+  const params = { kind: kind || null, q: q || null, limit: 100, cursor };
   const items = useResource(`items:${buildQuery(params)}:${scanVersion}`, "workspace/items", params);
 
   useEffect(() => {
-    setPages([]);
-    setCursor(null);
-  }, [kind, q, scanVersion]);
-  useEffect(() => {
-    if (items.data) setPages((previous) => (cursor ? [...previous, ...items.data.items] : items.data.items));
-  }, [items.data]);
+    if (!items.data || items.stale) return;
+    setPaging((previous) => {
+      if (previous.key !== listKey || !cursor) return { key: listKey, cursor, items: items.data.items };
+      return { key: listKey, cursor, items: [...previous.items, ...items.data.items] };
+    });
+  }, [items.data, items.stale, listKey]);
   useEffect(() => {
     if ((query.get("q") || "") !== q) navigate("workspace", withChanges(query, { q: q || null }), { replace: true });
   }, [q]);
@@ -78,7 +81,8 @@ export function WorkspaceView({ route }) {
     }
   };
 
-  const list = pages;
+  const list = paging.key === listKey ? paging.items : [];
+  const listReady = Boolean(items.data && !items.loading && !items.stale);
   return html`<div class="page page-workspace">
     <header class="page-head">
       <div>
@@ -129,7 +133,7 @@ export function WorkspaceView({ route }) {
               })}
             </tbody>
           </table>
-          ${items.data && !list.length &&
+          ${listReady && !list.length &&
           html`<${EmptyState} title=${q || kind ? "Nothing matches" : "No artifacts under this root"} icon="file">
             ${q || kind
               ? "Clear the search or pick another kind."
@@ -137,8 +141,8 @@ export function WorkspaceView({ route }) {
           </${EmptyState}>`}
         </div>
         <footer class="pager">
-          <span class="subtle">${items.data ? `${fmtCount(list.length)} of ${fmtCount(items.data.total)}` : ""}</span>
-          ${items.data?.next_cursor && html`<${Button} variant="ghost" onClick=${() => setCursor(items.data.next_cursor)}>Load more</${Button}>`}
+          <span class="subtle">${listReady ? `${fmtCount(list.length)} of ${fmtCount(items.data.total)}` : ""}</span>
+          ${listReady && items.data?.next_cursor && html`<${Button} variant="ghost" onClick=${() => setPaging((previous) => ({ key: listKey, cursor: items.data.next_cursor, items: previous.key === listKey ? previous.items : [] }))}>Load more</${Button}>`}
         </footer>`}
   </div>`;
 }

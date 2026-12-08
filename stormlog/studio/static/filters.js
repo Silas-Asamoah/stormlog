@@ -26,6 +26,8 @@ export function filterParams(query, { omit = [] } = {}) {
     if (!values.length) continue;
     params[key] = REPEATABLE.has(key) ? values : values[values.length - 1];
   }
+  // The API rejects window_membership without a window; drop an orphan one.
+  if (!params.window_ms) delete params.window_membership;
   return params;
 }
 
@@ -62,20 +64,25 @@ export function windowFromSeconds(startText, endText) {
 }
 
 export function parseWindowMs(value) {
-  if (typeof value !== "string" || !value.includes(",")) return null;
-  const [start, end] = value.split(",").map(Number);
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  if (typeof value !== "string") return null;
+  const parts = value.split(",");
+  if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) return null;
+  const start = Number(parts[0]);
+  const end = Number(parts[1]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) return null;
   return { startMs: start, endMs: end >= 1e12 ? null : end };
 }
 
 // "METRIC:MIN:MAX" as the API's latency takes it; MAX may be empty.
 export function parseLatency(value) {
   if (typeof value !== "string") return null;
-  const [metric, min, max] = value.split(":");
-  if (!metric || min === undefined) return null;
-  return {
-    metric,
-    minMs: Number(min),
-    maxMs: max === undefined || max === "" ? null : Number(max),
-  };
+  const parts = value.split(":");
+  if (parts.length !== 3) return null;
+  const [metric, min, max] = parts;
+  if (!metric || !min.trim()) return null;
+  const minMs = Number(min);
+  const maxMs = max === "" ? null : Number(max);
+  if (!Number.isFinite(minMs) || minMs < 0) return null;
+  if (maxMs !== null && (!Number.isFinite(maxMs) || maxMs < minMs)) return null;
+  return { metric, minMs, maxMs };
 }
