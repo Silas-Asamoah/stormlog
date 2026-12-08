@@ -3,23 +3,30 @@
 // redaction, so the fields that may be sensitive are listed and the user
 // confirms they reviewed them.
 
-import { html, useState } from "./vendor/preact-htm.js";
+import { html, useEffect, useState } from "./vendor/preact-htm.js";
 import { download } from "./api.js";
 import { indexKey, useArtifact, useResource } from "./hooks.js";
 import { buildHash, buildQuery } from "./router.js";
 import { filterParams } from "./filters.js";
 import { fmtBytes, fmtCount, shortHash } from "./format.js";
-import { Badge, Banner, Button, ErrorState, KeyValue, Panel, Skeleton } from "./ui.js";
+import { Badge, Banner, Button, EmptyState, ErrorState, KeyValue, Panel, Skeleton } from "./ui.js";
 
 export function ExportView({ route }) {
   const { query } = route;
   const { path, doc } = useArtifact();
   const gen = indexKey(doc.data);
+  const indexFailed = doc.data?.artifact?.status === "failed" || Boolean(doc.error);
   const filters = filterParams(query);
   const params = { artifact: path, ...filters };
-  const preview = useResource(gen ? `export:${gen}:${buildQuery(params)}` : null, "artifact/export/preview", params, { scope: path });
+  const exportKey = `${gen || ""}:${buildQuery(params)}`;
+  const preview = useResource(gen ? `export:${exportKey}` : null, "artifact/export/preview", params, { scope: path });
   const [reviewed, setReviewed] = useState(false);
   const [state, setState] = useState({ busy: false, error: null, done: false });
+
+  useEffect(() => {
+    setReviewed(false);
+    setState({ busy: false, error: null, done: false });
+  }, [exportKey]);
 
   const start = async () => {
     setState({ busy: true, error: null, done: false });
@@ -40,7 +47,11 @@ export function ExportView({ route }) {
         <p class="page-sub">The selection’s original request lines, in file order, exactly as written. Change the selection in <a href=${back}>Requests</a>.</p>
       </div>
     </header>
-    ${preview.error
+    ${indexFailed
+      ? html`<${EmptyState} icon="alert" title="Nothing to export from this artifact">
+          The banner above says why Studio cannot index it. <a href=${`#/sources?artifact=${encodeURIComponent(path)}`}>Sources</a> still lists what it holds.
+        </${EmptyState}>`
+      : preview.error
       ? html`<${ErrorState} error=${preview.error} onRetry=${preview.reload} />`
       : !p
         ? html`<${Skeleton} lines=${10} />`

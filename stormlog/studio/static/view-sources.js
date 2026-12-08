@@ -138,7 +138,7 @@ export function currentValue(summary, entry) {
   return { text, sub: null };
 }
 
-function Catalog({ catalog, summary, filtered }) {
+function Catalog({ catalog, summary, summaryUnavailable, filtered }) {
   const [text, setText] = useState("");
   const metrics = useMemo(() => {
     const needle = text.trim().toLowerCase();
@@ -160,8 +160,8 @@ function Catalog({ catalog, summary, filtered }) {
           ${metrics.map((m) => html`<tr key=${m.key}>
             <th scope="row"><span class="mono">${m.key}</span><span class="row-sub">${m.label}</span></th>
             <td class="num mono">${(() => {
+              if (!summary) return html`<span class="subtle">${summaryUnavailable ? "—" : "…"}</span>`;
               const current = currentValue(summary, m);
-              if (!summary) return html`<span class="subtle">…</span>`;
               if (!current) return html`<span class="subtle" title="Per request or per sample: see Requests or Records">—</span>`;
               return html`${current.text ?? html`<span class="value-missing">Unavailable</span>`}${current.sub && html`<span class="row-sub">${current.sub}</span>`}`;
             })()}</td>
@@ -274,8 +274,9 @@ export function SourcesView({ route }) {
   const summaryParams = { artifact: path, ...filters };
   const summary = useResource(tab === "catalog" && indexKey(doc.data) ? `summary:${indexKey(doc.data)}:${buildQuery(filters)}` : null, "artifact/summary", summaryParams, { scope: path });
 
+  const summaryUnavailable = doc.data?.artifact?.status === "failed" || Boolean(doc.error) || Boolean(summary.error);
   let body;
-  if (tab === "catalog") body = catalog.error ? html`<${ErrorState} error=${catalog.error} onRetry=${catalog.reload} />` : html`<${Catalog} catalog=${catalog.data} summary=${summary.data} filtered=${Object.keys(filters).length > 0} />`;
+  if (tab === "catalog") body = catalog.error ? html`<${ErrorState} error=${catalog.error} onRetry=${catalog.reload} />` : html`<${Catalog} catalog=${catalog.data} summary=${summary.data} summaryUnavailable=${summaryUnavailable} filtered=${Object.keys(filters).length > 0} />`;
   else if (tab === "records")
     body = sources.error ? html`<${ErrorState} error=${sources.error} onRetry=${sources.reload} />` : sources.data ? html`<${Records} sources=${sources.data} artifactDoc=${doc.data} />` : html`<${Skeleton} lines=${8} />`;
   else if (tab === "analysis") body = gen ? html`<${Analysis} path=${path} gen=${gen} />` : html`<${Skeleton} lines=${4} />`;

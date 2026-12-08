@@ -2,7 +2,7 @@
 // change; when it falls outside the selection the server says so
 // (`in_selection: false`) and the inspector keeps showing it.
 
-import { html, useEffect, useState } from "./vendor/preact-htm.js";
+import { html, useEffect, useRef, useState } from "./vendor/preact-htm.js";
 import { api, download, ticketUrl } from "./api.js";
 import { useResource } from "./hooks.js";
 import { buildQuery } from "./router.js";
@@ -37,17 +37,23 @@ function TimingBar({ ttft, e2e }) {
 }
 
 // Opens one original line in a new tab through a single-use ticket. The tab
+function sanitizeFilename(id) {
+  const cleaned = String(id || "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "");
+  return cleaned || "request";
+}
+
 // opens first, inside the click, so pop-up blockers allow it.
 async function openLine(path, line, sha256) {
   const tab = window.open("about:blank", "_blank");
+  if (!tab) {
+    throw new Error("Pop-up was blocked by the browser; allow pop-ups for this address to open JSONL in a new tab.");
+  }
   try {
     const url = await ticketUrl("artifact/line", { artifact: path, line, sha256 });
-    if (tab) {
-      tab.opener = null;
-      tab.location.href = url;
-    }
+    tab.opener = null;
+    tab.location.href = url;
   } catch (error) {
-    tab?.close();
+    tab.close();
     throw error;
   }
 }
@@ -56,6 +62,7 @@ async function openLine(path, line, sha256) {
 // file. Line and SHA-256 pin it: a changed file fails instead of saving.
 function RequestActions({ path, row }) {
   const [error, setError] = useState(null);
+  useEffect(() => setError(null), [path, row.line, row.request_id]);
   const run = (action) => () => {
     setError(null);
     action().catch(setError);
@@ -63,18 +70,31 @@ function RequestActions({ path, row }) {
   const params = { artifact: path, line: row.line, sha256: row.line_sha256 };
   return html`<div class="inspector-actions">
     <${Button} variant="ghost" icon="external" onClick=${run(() => openLine(path, row.line, row.line_sha256))}>Open JSONL</${Button}>
-    <${Button} icon="export" onClick=${run(() => download("artifact/line", params, `${row.request_id}.jsonl`))}>Export request</${Button}>
+    <${Button} icon="export" onClick=${run(() => download("artifact/line", params, `${sanitizeFilename(row.request_id)}.jsonl`))}>Export request</${Button}>
     ${error && html`<p class="field-error" role="alert">${error.message}</p>`}
   </div>`;
 }
 
 function RawLine({ path, line, sha256, label }) {
   const [state, setState] = useState({ text: null, error: null, loading: false });
-  useEffect(() => setState({ text: null, error: null, loading: false }), [path, line]);
+  const abortRef = useRef(null);
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setState({ text: null, error: null, loading: false });
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [path, line]);
   const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setState({ text: null, error: null, loading: true });
     try {
-      const text = await api("artifact/line", { artifact: path, line, sha256 }, { text: true });
+      const text = await api("artifact/line", { artifact: path, line, sha256 }, { text: true, signal: controller.signal });
+      if (controller.signal.aborted) return;
       let pretty = text;
       try {
         // Re-indent for reading only; integers past 2^53 keep their digits
@@ -85,6 +105,7 @@ function RawLine({ path, line, sha256, label }) {
       }
       setState({ text, pretty, error: null, loading: false });
     } catch (error) {
+      if (controller.signal.aborted || error?.name === "AbortError") return;
       setState({ text: null, error, loading: false });
     }
   };
@@ -106,54 +127,72 @@ function Gaps({ path, row, gaps }) {
   const [all, setAll] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const abortRef = useRef(null);
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
     setAll(null);
+    setLoading(false);
     setError(null);
-  }, [row.request_id, row.line]);
-  if (!gaps || !gaps.n) {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [path, row.request_id, row.line]);
+  const totalGaps = gaps ? (gaps.gap_count ?? gaps.n ?? 0) : 0;
+  if (!gaps || !totalGaps) {
     return html`<p class="note">${row.stream ? "No chunk intervals were recorded." : "Non-streaming response: there are no chunk intervals."}</p>`;
   }
-  const shown = all || gaps.first;
+  const shown = all || gaps.first || [];
   const loadAll = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
       const values = [];
-      for (let offset = 0; offset < gaps.n; offset += 10000) {
-        const page = await api("artifact/request/chunks", { artifact: path, request_id: row.request_id, line: row.line, offset, limit: 10000 });
+      for (let offset = 0; offset < totalGaps; offset += 10000) {
+        const page = await api(
+          "artifact/request/chunks",
+          { artifact: path, request_id: row.request_id, line: row.line, offset, limit: 10000 },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
         values.push(...page.gaps_ms);
         if (!page.gaps_ms.length) break;
       }
-      setAll(values);
+      if (!controller.signal.aborted) setAll(values);
     } catch (caught) {
+      if (controller.signal.aborted || caught?.name === "AbortError") return;
       setError(caught);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
-  // Bounded rendering: the bars draw at most 2,000 values; the list and the
-  // raw record keep every one.
+  // Bounded rendering: the bars draw at most 2,000 values; the list renders up to 20,000.
   const drawn = shown.slice(0, 2000);
+  const listLimit = 20000;
   return html`<div class="gaps">
     <${KeyValue}
       rows=${[
         ["p50 / max", html`${fmtMs(gaps.p50) ?? "—"} / ${fmtMs(gaps.max) ?? "—"} ms`],
         ["p95", html`<${Value} text=${fmtMs(gaps.p95)} unit="ms" />`],
-        ["Gaps", fmtCount(gaps.n)],
+        ["Gaps", gaps.n !== totalGaps ? `${fmtCount(totalGaps)} (${fmtCount(gaps.n)} numeric)` : fmtCount(totalGaps)],
       ]}
     />
     <${GapBars} gaps=${drawn} />
     <p class="note">
-      ${shown.length < gaps.n ? `First ${fmtCount(shown.length)} of ${fmtCount(gaps.n)} gaps drawn; the statistics cover all of them. ` : ""}
+      ${shown.length < totalGaps ? `First ${fmtCount(shown.length)} of ${fmtCount(totalGaps)} gaps drawn; the statistics cover all numeric gaps. ` : ""}
       ${drawn.length < shown.length ? `Bars show the first ${fmtCount(drawn.length)}. ` : ""}
       A chunk can carry several tokens, so these gaps are not inter-token latency.
     </p>
-    ${shown.length < gaps.n &&
-    html`<${Button} variant="ghost" onClick=${loadAll} disabled=${loading}>${loading ? "Loading gaps…" : `Load all ${fmtCount(gaps.n)} gaps`}</${Button}>`}
+    ${shown.length < totalGaps &&
+    html`<${Button} variant="ghost" onClick=${loadAll} disabled=${loading}>${loading ? "Loading gaps…" : `Load all ${fmtCount(totalGaps)} gaps`}</${Button}>`}
     ${error && html`<p class="field-error" role="alert">${error.message}</p>`}
     <details class="gap-list">
-      <summary>Show all ${fmtCount(shown.length)} gap values</summary>
-      <ol class="mono">${shown.slice(0, 20000).map((value) => html`<li>${value == null ? "not a number" : fmtMs(value)}</li>`)}</ol>
+      <summary>${shown.length > listLimit ? `Show first ${fmtCount(listLimit)} of ${fmtCount(shown.length)} gap values` : `Show all ${fmtCount(shown.length)} gap values`}</summary>
+      <ol class="mono">${shown.slice(0, listLimit).map((value) => html`<li>${value == null ? "not a number" : fmtMs(value)}</li>`)}</ol>
     </details>
   </div>`;
 }

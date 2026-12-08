@@ -25,6 +25,8 @@ export const DEFAULT_CONFIG = {
   arrival: "closed",
   concurrency: "1,4,8",
   rate: "",
+  burstSize: "4",
+  burstInterval: "2",
   inputTokens: "512,4096",
   outputTokens: "128",
   requests: "120",

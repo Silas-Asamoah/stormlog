@@ -171,6 +171,14 @@ test("the configure preview validates and builds a real CLI command", () => {
   assert.match(command, /--no-stream/);
   assert.match(command, /--slo ttft:500/);
   assert.doesNotMatch(command, /--slo e2e/);
+  const burst = { ...base, arrival: "burst", burstSize: "8", burstInterval: "1.5", model: "my model", output: "runs/my run.jsonl" };
+  assert.deepEqual(preview.validateConfig(burst), {});
+  const burstCmd = preview.profileCommand(burst).replace(/ \\\n {2}/g, " ");
+  assert.match(burstCmd, /--arrival burst --burst-size 8 --burst-interval 1\.5/);
+  assert.doesNotMatch(burstCmd, /--rate/);
+  assert.match(burstCmd, /--model 'my model'/);
+  assert.match(burstCmd, /--output 'runs\/my run\.jsonl'/);
+  assert.ok(preview.validateConfig({ ...burst, burstSize: "0" }).burstSize);
 });
 
 test("the catalog's current value reads the summary at the metric's key", async () => {

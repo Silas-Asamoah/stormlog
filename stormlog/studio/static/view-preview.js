@@ -90,7 +90,12 @@ export function validateConfig(config) {
   }
   if (!config.model.trim()) errors.model = "Name the model the server serves.";
   if (config.arrival === "closed" && !LIST.test(config.concurrency)) errors.concurrency = "Comma-separated whole numbers, such as 1,4,8.";
-  if (config.arrival !== "closed" && config.arrival !== "burst" && !DECIMALS.test(config.rate)) errors.rate = "Requests per second, comma-separated.";
+  if (config.arrival === "burst") {
+    if (!/^\s*\d+\s*$/.test(config.burstSize || "") || Number(config.burstSize) < 1) errors.burstSize = "Positive whole number of requests per burst.";
+    if (!(Number(config.burstInterval) > 0)) errors.burstInterval = "Positive number of seconds between bursts.";
+  } else if (config.arrival !== "closed" && !DECIMALS.test(config.rate)) {
+    errors.rate = "Requests per second, comma-separated.";
+  }
   if (!LIST.test(config.inputTokens)) errors.inputTokens = "Comma-separated token targets.";
   if (!LIST.test(config.outputTokens)) errors.outputTokens = "Comma-separated token caps.";
   if (!/^\d+$/.test(config.requests) || Number(config.requests) < 1) errors.requests = "At least 1 measured request per case.";
@@ -103,11 +108,13 @@ export function validateConfig(config) {
 }
 
 const compact = (value) => value.replace(/\s+/g, "");
+const shellQuote = (value) => (/^[\w./:@%+=,-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`);
 
 export function profileCommand(config) {
-  const parts = ["stormlog infer profile", `--base-url ${config.baseUrl}`, `--engine ${config.engine}`, `--model ${config.model || "MODEL"}`];
+  const parts = ["stormlog infer profile", `--base-url ${shellQuote(config.baseUrl)}`, `--engine ${config.engine}`, `--model ${shellQuote(config.model || "MODEL")}`];
   parts.push(`--arrival ${config.arrival}`);
   if (config.arrival === "closed") parts.push(`--concurrency ${compact(config.concurrency)}`);
+  else if (config.arrival === "burst") parts.push(`--burst-size ${compact(config.burstSize || "1")}`, `--burst-interval ${compact(config.burstInterval || "1")}`);
   else if (config.rate) parts.push(`--rate ${compact(config.rate)}`);
   parts.push(`--input-tokens ${compact(config.inputTokens)}`, `--output-tokens ${compact(config.outputTokens)}`);
   parts.push(`--requests ${config.requests}`, `--warmup-requests ${config.warmup}`);
@@ -115,7 +122,7 @@ export function profileCommand(config) {
   if (!config.stream) parts.push("--no-stream");
   if (config.sloTtft) parts.push(`--slo ttft:${config.sloTtft}`);
   if (config.sloE2e) parts.push(`--slo e2e:${config.sloE2e}`);
-  parts.push(`--output ${config.output}`);
+  parts.push(`--output ${shellQuote(config.output)}`);
   return parts.join(" \\\n  ");
 }
 
@@ -173,7 +180,12 @@ function Configure() {
     endpoint: config.baseUrl,
     model: config.model || null,
     tokenizer: config.tokenizer,
-    arrival: config.arrival === "closed" ? { mode: "closed", concurrency: compact(config.concurrency).split(",").map(Number) } : { mode: config.arrival, rate_per_second: compact(config.rate).split(",").filter(Boolean).map(Number) },
+    arrival:
+      config.arrival === "closed"
+        ? { mode: "closed", concurrency: compact(config.concurrency).split(",").map(Number) }
+        : config.arrival === "burst"
+          ? { mode: "burst", burst_size: Number(config.burstSize), burst_interval_seconds: Number(config.burstInterval) }
+          : { mode: config.arrival, rate_per_second: compact(config.rate).split(",").filter(Boolean).map(Number) },
     cases: { input_tokens: compact(config.inputTokens).split(",").map(Number), output_tokens: compact(config.outputTokens).split(",").map(Number) },
     requests_per_case: Number(config.requests),
     warmup_requests: Number(config.warmup),
@@ -183,7 +195,8 @@ function Configure() {
     resolved_at_start: ["engine version", "model revision", "tokenizer version", "GPU identity"],
   };
 
-  const caseCount = (config.arrival === "closed" ? plainList(config.concurrency) : plainList(config.rate)).length * plainList(config.inputTokens).length * plainList(config.outputTokens).length;
+  const arrivalCount = config.arrival === "closed" ? plainList(config.concurrency).length : config.arrival === "burst" ? 1 : plainList(config.rate).length;
+  const caseCount = arrivalCount * plainList(config.inputTokens).length * plainList(config.outputTokens).length;
   const perCase = (Number(config.requests) || 0) + (Number(config.warmup) || 0);
   const reset = () => {
     setConfig(DEFAULT_CONFIG);
@@ -207,7 +220,10 @@ function Configure() {
           <${Field} label="Arrival"><${Select} value=${config.arrival} options=${ARRIVALS} onChange=${set("arrival")} /></${Field}>
           ${config.arrival === "closed"
             ? html`<${Field} label="Concurrency" error=${err("concurrency")} hint="One case per level">${input("concurrency", { inputmode: "numeric" })}</${Field}>`
-            : html`<${Field} label="Rate, req/s" error=${err("rate")}>${input("rate", { inputmode: "decimal", placeholder: "2,4,8" })}</${Field}>`}
+            : config.arrival === "burst"
+              ? html`<${Field} label="Burst size" error=${err("burstSize")}>${input("burstSize", { inputmode: "numeric", placeholder: "4" })}</${Field}>
+                <${Field} label="Burst interval, s" error=${err("burstInterval")}>${input("burstInterval", { inputmode: "decimal", placeholder: "2" })}</${Field}>`
+              : html`<${Field} label="Rate, req/s" error=${err("rate")}>${input("rate", { inputmode: "decimal", placeholder: "2,4,8" })}</${Field}>`}
           <${Field} label="Input tokens" error=${err("inputTokens")}>${input("inputTokens", { inputmode: "numeric" })}</${Field}>
           <${Field} label="Output tokens" error=${err("outputTokens")}>${input("outputTokens", { inputmode: "numeric" })}</${Field}>
           <${Field} label="Responses" class="span-2"><${Segmented} label="Responses" value=${config.stream ? "stream" : "full"} onChange=${(v) => set("stream")(v === "stream")} options=${[{ value: "stream", label: "Streaming" }, { value: "full", label: "Non-streaming" }]} /></${Field}>

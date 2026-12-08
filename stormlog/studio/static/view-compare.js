@@ -36,6 +36,7 @@ export function CompareView({ route }) {
   const { query } = route;
   const { path, doc } = useArtifact();
   const gen = indexKey(doc.data);
+  const indexFailed = doc.data?.artifact?.status === "failed" || Boolean(doc.error);
   const cases = useResource(gen ? `cases:${path}:${gen}` : null, "artifact/cases", { artifact: path }, { scope: path });
   const baselineId = query.get("baseline");
   // A second artifact whose cases are matched by case_id. Polls while its
@@ -48,6 +49,13 @@ export function CompareView({ route }) {
   });
   const refRows = new Map((ref.data?.artifact?.status === "building" ? [] : ref.data?.cases || []).map((row) => [row.case_id, row]));
   const config = doc.data?.session?.config;
+  const refOptions = [
+    { value: "", label: "None" },
+    ...(items.data?.items || []).filter((item) => item.path !== path).map((item) => ({ value: item.path, label: item.path })),
+  ];
+  if (refPath && !refOptions.some((option) => option.value === refPath)) {
+    refOptions.splice(1, 0, { value: refPath, label: refPath });
+  }
 
   const head = html`<header class="page-head">
     <div>
@@ -65,11 +73,18 @@ export function CompareView({ route }) {
         aria-label="Reference artifact"
         value=${refPath || ""}
         onChange=${(value) => navigate("compare", withChanges(query, { ref: value || null }), { replace: true })}
-        options=${[{ value: "", label: "None" }, ...(items.data?.items || []).filter((item) => item.path !== path).map((item) => ({ value: item.path, label: item.path }))]}
+        options=${refOptions}
       />
     </label>
   </header>`;
 
+  if (indexFailed) {
+    return html`<div class="page">${head}
+      <${EmptyState} icon="alert" title="No cases to compare in this artifact">
+        The banner above says why Studio cannot index it. <a href=${`#/sources?artifact=${encodeURIComponent(path)}`}>Sources</a> still lists what it holds.
+      </${EmptyState}>
+    </div>`;
+  }
   if (cases.error) {
     const tooMany = cases.error.code === "limit_exceeded";
     return html`<div class="page">${head}
@@ -88,6 +103,9 @@ export function CompareView({ route }) {
     return html`<div class="page">${head}<${EmptyState} title="No measured cases">This artifact has no measured phase to compare.</${EmptyState}></div>`;
   }
   const baseline = rows.find((row) => row.case_id === baselineId) || null;
+  const outputTps = (summary) =>
+    summary.counts.successful > 0 && summary.tokens.output.known > 0 ? (summary.throughput?.output_tokens_per_second ?? null) : null;
+  const baseTps = baseline ? outputTps(baseline.summary) : null;
   const metric = (row, key, q) => row.summary.latency.metrics[key]?.successful?.[q];
   const setBaseline = (id) => navigate("compare", withChanges(query, { baseline: id === baselineId ? null : id }), { replace: true });
 
@@ -97,7 +115,7 @@ export function CompareView({ route }) {
       <p>
         <strong>${fmtCount(rows.length)}</strong> cases · scope <span class="mono">${cases.data.comparison_scope}</span>
         ${baseline ? html` · baseline <span class="mono">${baseline.case_id}</span>` : " · pick a baseline to show differences"}
-        ${refPath && html` · reference <span class="mono">${refPath}</span>${ref.data?.artifact?.status === "building" ? " (indexing…)" : ` · ${fmtCount(rows.filter((row) => refRows.has(row.case_id)).length)} matched cases`}`}
+        ${refPath && html` · reference <span class="mono">${refPath}</span>${ref.data?.artifact?.status === "building" ? " (indexing…)" : ref.error ? "" : !ref.data ? " (loading…)" : ` · ${fmtCount(rows.filter((row) => refRows.has(row.case_id)).length)} matched cases`}`}
       </p>
       ${ref.error && html`<p class="field-error" role="alert">${ref.error.message}</p>`}
     </div>
@@ -125,8 +143,9 @@ export function CompareView({ route }) {
           ${rows.map((row) => {
             const s = row.summary;
             const isBase = baseline && row.case_id === baseline.case_id;
-            const tps = s.throughput?.output_tokens_per_second ?? null;
             const out = s.tokens.output;
+            const tps = outputTps(s);
+            const tpsReason = tps != null ? "" : s.counts.successful === 0 ? "No successful requests" : out.known === 0 ? "No output token counts recorded" : reasonText(s.selection.rate.reason) || "";
             return html`<tr class=${isBase ? "is-selected" : ""} key=${row.case_id}>
               <td>
                 <input
@@ -160,7 +179,7 @@ export function CompareView({ route }) {
               <td class="num mono"><${Quantile} estimate=${metric(row, "client.ttft", "p95")} /></td>
               <td class="num mono"><${Quantile} estimate=${metric(row, "client.e2e", "p95")} /></td>
               <td class="num mono"><${Quantile} estimate=${metric(row, "client.e2e", "p99")} /></td>
-              <td class="num mono" title=${s.throughput ? "" : reasonText(s.selection.rate.reason) || ""}>${fmtRate(tps) ?? html`<span class="value-missing">—</span>`}</td>
+              <td class="num mono" title=${tpsReason}>${fmtRate(tps) ?? html`<span class="value-missing">—</span>`}</td>
               <td class=${`num mono ${out.partial ? "tone-warn-text" : ""}`}>${out.eligible ? `${fmtCount(out.known)} / ${fmtCount(out.eligible)}` : "—"}</td>
               ${refPath &&
               html`<td class="num mono">${refRows.has(row.case_id) ? html`<${Quantile} estimate=${metric(refRows.get(row.case_id), "client.ttft", "p95")} />` : html`<span class="value-missing" title="no case with this ID in the reference">—</span>`}</td>
@@ -168,7 +187,7 @@ export function CompareView({ route }) {
               ${baseline &&
               html`<td class="num mono"><${Delta} value=${metric(row, "client.ttft", "p95")?.value_ms} base=${metric(baseline, "client.ttft", "p95")?.value_ms} /></td>
                 <td class="num mono"><${Delta} value=${metric(row, "client.e2e", "p95")?.value_ms} base=${metric(baseline, "client.e2e", "p95")?.value_ms} /></td>
-                <td class="num mono"><${Delta} value=${tps} base=${baseline.summary.throughput?.output_tokens_per_second} worseWhenHigher=${false} /></td>`}
+                <td class="num mono"><${Delta} value=${tps} base=${baseTps} worseWhenHigher=${false} /></td>`}
             </tr>`;
           })}
         </tbody>
