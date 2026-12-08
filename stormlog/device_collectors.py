@@ -606,6 +606,63 @@ class MPSDeviceCollector(DeviceMemoryCollector):
             raise RuntimeError(result.core_error or "MPS sample collection failed")
         return result.sample
 
+    @staticmethod
+    def _read_recommended_max_memory(
+        torch_mps: Any,
+    ) -> tuple[bool, int, Optional[str]]:
+        recommendation = getattr(torch_mps, "recommended_max_memory", None)
+        if recommendation is None:
+            return False, 0, None
+        try:
+            return True, int(recommendation()), None
+        except Exception as exc:
+            return True, 0, str(exc)
+
+    def _resolve_capacity(
+        self, torch_mps: Any, used: int
+    ) -> tuple[Optional[int], Optional[int], tuple[str, ...], dict[str, str]]:
+        capacity_fields = ("device_total_bytes", "device_free_bytes")
+        physical_total = self._physical_unified_memory_bytes()
+        has_recommendation, recommended_total, rec_error = (
+            self._read_recommended_max_memory(torch_mps)
+        )
+        # The MPS recommendation is a soft working-set limit and usage can exceed it.
+        total: Optional[int] = None
+        error_message: Optional[str] = None
+        if physical_total is not None:
+            total = max(physical_total, recommended_total)
+            if total < used:
+                total = None
+                error_message = (
+                    "detected MPS device capacity is less than current driver "
+                    "memory usage"
+                )
+        elif has_recommendation:
+            if rec_error is not None:
+                error_message = rec_error
+            elif recommended_total >= used and recommended_total > 0:
+                total = recommended_total
+            elif recommended_total > 0:
+                error_message = (
+                    "torch.mps.recommended_max_memory() is below current driver "
+                    "memory usage and physical memory is unavailable"
+                )
+            else:
+                error_message = (
+                    "torch.mps.recommended_max_memory() returned no usable capacity"
+                )
+
+        if total is not None:
+            return total, max(total - used, 0), (), {}
+        if error_message is not None:
+            return (
+                None,
+                None,
+                capacity_fields,
+                dict.fromkeys(capacity_fields, error_message),
+            )
+        return None, None, (), {}
+
     def sample_with_diagnostics(self) -> DeviceMemorySampleResult:
         import torch.mps as torch_mps
 
@@ -620,48 +677,7 @@ class MPSDeviceCollector(DeviceMemoryCollector):
             )
 
         used = max(allocated, reserved)
-
-        physical_total = self._physical_unified_memory_bytes()
-        recommended_total = 0
-        capacity_fields = ("device_total_bytes", "device_free_bytes")
-        errors: dict[str, str] = {}
-        recommendation = getattr(torch_mps, "recommended_max_memory", None)
-        if recommendation is not None:
-            try:
-                recommended_total = int(recommendation())
-            except Exception as exc:
-                if physical_total is None:
-                    errors = dict.fromkeys(capacity_fields, str(exc))
-
-        # The MPS recommendation is a soft working-set limit and usage can exceed it.
-        total = physical_total
-        if physical_total is not None:
-            total = max(physical_total, recommended_total)
-        elif recommended_total > 0 and recommended_total >= used:
-            total = recommended_total
-        if total is not None and total < used:
-            total = None
-            errors = dict.fromkeys(
-                capacity_fields,
-                "detected MPS device capacity is less than current driver memory usage",
-            )
-        free = max(total - used, 0) if total is not None else None
-
-        supports_total = physical_total is not None or recommendation is not None
-        partial_fields: tuple[str, ...] = ()
-        if total is None and supports_total:
-            partial_fields = capacity_fields
-            if not errors:
-                if recommended_total > 0 and recommended_total < used:
-                    message = (
-                        "torch.mps.recommended_max_memory() is below current driver "
-                        "memory usage and physical memory is unavailable"
-                    )
-                else:
-                    message = (
-                        "torch.mps.recommended_max_memory() returned no usable capacity"
-                    )
-                errors = dict.fromkeys(capacity_fields, message)
+        total, free, partial_fields, errors = self._resolve_capacity(torch_mps, used)
 
         return DeviceMemorySampleResult(
             sample=DeviceMemorySample(
