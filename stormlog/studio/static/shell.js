@@ -65,7 +65,11 @@ function ArtifactPicker({ path }) {
 function IndexBanner({ artifactDoc }) {
   const { data, error } = artifactDoc;
   if (error) {
-    return html`<${Banner} tone="bad" title="This artifact cannot be opened">${error.message}</${Banner}>`;
+    return html`<${Banner}
+      tone="bad"
+      title="This artifact cannot be opened"
+      action=${html`<${Button} variant="ghost" onClick=${artifactDoc.reload}>Retry</${Button}>`}
+    >${error.message}</${Banner}>`;
   }
   if (!data) return null;
   const { artifact, index, warnings } = data;

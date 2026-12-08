@@ -121,6 +121,21 @@ test("api() sends the bearer header, repeats params and polls a 202", async () =
   assert.equal(calls[0].init.credentials, "omit");
 });
 
+test("api() rejects immediately if aborted during 202 onPending", async () => {
+  const controller = new AbortController();
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ status: "running" }), { status: 202, headers: { "Retry-After": "10" } });
+  const started = Date.now();
+  await assert.rejects(
+    api.api("artifact/analysis", { artifact: "a.jsonl" }, {
+      signal: controller.signal,
+      onPending: () => controller.abort(),
+    }),
+    (err) => err?.name === "AbortError",
+  );
+  assert.ok(Date.now() - started < 500, "should not wait for Retry-After when already aborted");
+});
+
 test("nice ticks cover the range with round steps", () => {
   assert.deepEqual(charts.niceTicks(880), [0, 500, 1000]);
   assert.deepEqual(charts.niceTicks(1.56), [0, 0.5, 1, 1.5, 2]);

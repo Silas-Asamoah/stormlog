@@ -40,18 +40,23 @@ export function useResource(key, route, params, { pollMs, onPending, scope = nul
     api(route, paramsRef.current, {
       signal: controller.signal,
       onPending: (document) => {
+        if (controller.signal.aborted) return;
         pendingRef.current?.(document);
-        setState((previous) => ({ ...previous, pending: document }));
+        setState((previous) => ({ ...previous, pending: document, scope }));
       },
     })
       .then((data) => {
-        setState({ data, error: null, loading: false, key, scope });
+        if (controller.signal.aborted) return;
+        setState({ data, error: null, loading: false, pending: null, key, scope });
         const delay = pollRef.current?.(data);
         if (typeof delay === "number") timer = setTimeout(() => setTick((n) => n + 1), delay);
       })
       .catch((error) => {
-        if (error?.name === "AbortError") return;
-        setState((previous) => ({ data: previous.key === key ? previous.data : null, error, loading: false, key, scope }));
+        if (controller.signal.aborted || error?.name === "AbortError") return;
+        setState((previous) => ({ data: previous.key === key ? previous.data : null, error, loading: false, pending: null, key, scope }));
+        if (pollRef.current && (error?.code === "busy" || error?.code === "disconnected")) {
+          timer = setTimeout(() => setTick((n) => n + 1), 3000);
+        }
       });
     return () => {
       controller.abort();
@@ -65,7 +70,7 @@ export function useResource(key, route, params, { pollMs, onPending, scope = nul
     data: sameScope ? state.data : null,
     error: sameScope ? state.error : null,
     loading: state.loading,
-    pending: state.pending || null,
+    pending: sameScope ? state.pending || null : null,
     // Data from another key is stale too: the effect that starts loading runs
     // after the first render with the new key.
     stale: sameScope && state.data != null && (state.loading || state.key !== key),
@@ -82,20 +87,21 @@ export function useDebounced(value, delay) {
   return debounced;
 }
 
-// Width of an element, for charts drawn in pixels.
+// Width of an element, for charts drawn in pixels. Uses a callback ref so
+// ResizeObserver attaches even when a chart renders null on its first mount.
 export function useWidth(fallback = 600) {
-  const ref = useRef(null);
+  const [node, setNode] = useState(null);
   const [width, setWidth] = useState(fallback);
   useEffect(() => {
-    if (!ref.current) return undefined;
+    if (!node) return undefined;
     const observer = new ResizeObserver(([entry]) => {
       const next = Math.round(entry.contentRect.width);
       if (next > 0) setWidth(next);
     });
-    observer.observe(ref.current);
+    observer.observe(node);
     return () => observer.disconnect();
-  }, []);
-  return [ref, width];
+  }, [node]);
+  return [setNode, width];
 }
 
 export function useInterval(callback, delay) {
