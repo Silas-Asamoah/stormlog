@@ -36,9 +36,9 @@ This matrix reflects the current behavior of the repository and is versioned for
 
 | Runtime backend | Telemetry collector | Allocator counters | Device used/free/total | Allocator-native analysis |
 | --- | --- | --- | --- | --- |
-| `cuda` | `stormlog.cuda_tracker` | ✅ | ✅ | history, fragmentation, attribution, bounded profiling |
-| `rocm` | `stormlog.rocm_tracker` | ✅ | ✅ | history, fragmentation, attribution, bounded profiling |
-| `mps` | `stormlog.mps_tracker` | allocated/reserved | used; free/total when `recommended_max_memory()` is available | none: MPS reports no inactive split blocks |
+| `cuda` | `stormlog.cuda_tracker` | ✅ | whole GPU, from NVML; without NVML, once the process uses the GPU | history, fragmentation, attribution, bounded profiling |
+| `rocm` | `stormlog.rocm_tracker` | ✅ | whole GPU, once the process uses it | history, fragmentation, attribution, bounded profiling |
+| `mps` | `stormlog.mps_tracker` | allocated/reserved | used is the process's driver allocation; total is physical memory | none: MPS reports no inactive split blocks |
 | injected device-only | collector-defined | N/A | capability-defined | explicitly unavailable |
 | `cpu` | `stormlog.cpu_tracker` | N/A | process/system memory contract | dedicated CPU profiler/tracker |
 

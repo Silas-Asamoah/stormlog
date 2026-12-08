@@ -267,6 +267,12 @@ class CPUMemoryTracker:
         self.max_events = max_events
         self.events: deque[TrackingEvent] = deque(maxlen=max_events)
         self._events_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        # Held across a session check and the sink write that follows it, and
+        # while the sink is replaced or closed: a sampler that outlives its
+        # session can then never write to a closed sink or to the next one.
+        self._sink_lock = threading.RLock()
+        self._session_generation = 0
         self.is_tracking = False
         self._stop_event = threading.Event()
         self._tracking_thread: Optional[threading.Thread] = None
@@ -326,108 +332,174 @@ class CPUMemoryTracker:
             world_size=self.distributed_identity["world_size"],
         )
         self._session_summary = summary
-        if self._telemetry_sink is not None and hasattr(
-            self._telemetry_sink, "start_session"
-        ):
-            self._session_summary = self._telemetry_sink.start_session(summary)
+        with self._sink_lock:
+            if self._telemetry_sink is not None and hasattr(
+                self._telemetry_sink, "start_session"
+            ):
+                self._session_summary = self._telemetry_sink.start_session(summary)
         return self._session_summary
 
     def get_session_summary(self) -> Optional[SessionSummary]:
         return self._session_summary
 
     def _ensure_telemetry_sink(self) -> None:
-        if self._telemetry_sink is None and self._telemetry_sink_config is not None:
-            self._telemetry_sink = AppendOnlyTelemetrySink(self._telemetry_sink_config)
+        with self._sink_lock:
+            if self._telemetry_sink is None and self._telemetry_sink_config is not None:
+                self._telemetry_sink = AppendOnlyTelemetrySink(
+                    self._telemetry_sink_config
+                )
+
+    def _is_stale(self, session_generation: Optional[int]) -> bool:
+        """Whether a sampler's session has ended; None is the current session."""
+        return (
+            session_generation is not None
+            and session_generation != self._session_generation
+        )
 
     def start_tracking(self) -> None:
-        if self.is_tracking:
-            return
-        self._session_summary = None
-        self._phase_state.reset()
-        self._ensure_telemetry_sink()
-        self._stop_event.clear()
-        with self._events_lock:
-            self.events.clear()
-            self.stats["peak_memory"] = 0
-            self.stats["total_events"] = 0
-            self.stats["alert_count"] = 0
-            self.stats["tracking_start_time"] = time.time()
-            self._history_dropped_events = 0
-        self._last_sink_diagnostics = self._empty_sink_diagnostics()
-        self._open_session()
-        self._tracking_thread = threading.Thread(
-            target=self._tracking_loop, daemon=True
-        )
-        self._tracking_thread.start()
-        self.is_tracking = True
-        self._add_event("start", 0, "CPU memory tracking started")
+        with self._lifecycle_lock:
+            if self.is_tracking:
+                return
+            self._session_generation += 1
+            generation = self._session_generation
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._session_summary = None
+            self._phase_state.reset()
+            self._ensure_telemetry_sink()
+            with self._events_lock:
+                self.events.clear()
+                self.stats["peak_memory"] = 0
+                self.stats["total_events"] = 0
+                self.stats["alert_count"] = 0
+                self.stats["tracking_start_time"] = time.time()
+                self._history_dropped_events = 0
+            self._last_sink_diagnostics = self._empty_sink_diagnostics()
+            session = self._open_session()
+            self._tracking_thread = threading.Thread(
+                target=self._tracking_loop,
+                args=(stop_event, generation, session.session_id),
+                daemon=True,
+            )
+            self._tracking_thread.start()
+            self.is_tracking = True
+            self._add_event("start", 0, "CPU memory tracking started")
 
     def stop_tracking(self) -> None:
-        if not self.is_tracking:
-            return
-        self.is_tracking = False
-        self._stop_event.set()
-        if self._tracking_thread:
-            self._tracking_thread.join(timeout=1.0)
-        self._add_event("stop", 0, "CPU memory tracking stopped")
-        self._close_telemetry_sink()
-        if self._session_summary is not None:
-            self._session_summary = finalize_session_summary(
-                self._session_summary,
-                ended_at_ns=now_ns(),
-            )
-        self._phase_state.reset()
+        with self._lifecycle_lock:
+            if not self.is_tracking:
+                return
+            stop_event = self._stop_event
+            tracking_thread = self._tracking_thread
+            # Advance the generation token before waking/joining so any stale
+            # worker that outlives the join timeout can never append into a
+            # stopped or newly started session.
+            self._session_generation += 1
+            self.is_tracking = False
+            self._tracking_thread = None
+            stop_event.set()
+            if tracking_thread is not None:
+                tracking_thread.join(timeout=1.0)
+            self._add_event("stop", 0, "CPU memory tracking stopped")
+            self._close_telemetry_sink()
+            if self._session_summary is not None:
+                self._session_summary = finalize_session_summary(
+                    self._session_summary,
+                    ended_at_ns=now_ns(),
+                )
+            self._phase_state.reset()
 
-    def _tracking_loop(self) -> None:
+    def _tracking_loop(
+        self,
+        stop_event: Optional[threading.Event] = None,
+        session_generation: Optional[int] = None,
+        session_id: Optional[str] = None,
+    ) -> None:
+        active_stop_event = self._stop_event if stop_event is None else stop_event
+        generation = (
+            self._session_generation
+            if session_generation is None
+            else session_generation
+        )
+        active_session_id = session_id
+        if active_session_id is None:
+            active_session_id = (
+                self._open_session().session_id
+                if self._session_summary is None
+                else self._session_summary.session_id
+            )
         last_rss = self._current_rss()
 
-        while not self._stop_event.wait(self.sampling_interval):
+        while not active_stop_event.wait(self.sampling_interval):
             try:
                 current_rss = self._current_rss()
             except Exception as exc:
                 logger.debug("Error sampling RSS in tracking loop: %s", exc)
                 continue
 
-            change = current_rss - last_rss
-            is_new_peak = False
-            with self._events_lock:
-                self.stats["total_events"] += 1
-                if current_rss > self.stats["peak_memory"]:
-                    self.stats["peak_memory"] = current_rss
-                    is_new_peak = True
+            self._record_sample(
+                current_rss, last_rss, generation, session_id=active_session_id
+            )
+            if generation != self._session_generation:
+                return
+            last_rss = current_rss
+            self._flush_telemetry_sink(session_generation=generation)
 
-            if is_new_peak:
-                self._add_event(
-                    "peak",
-                    change,
-                    f"New CPU peak RSS: {self._format_bytes(current_rss)}",
-                    rss=current_rss,
-                )
+    def _record_sample(
+        self,
+        current_rss: int,
+        last_rss: int,
+        generation: int,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        change = current_rss - last_rss
+        is_new_peak = False
+        with self._events_lock:
+            if generation != self._session_generation:
+                return
+            self.stats["total_events"] += 1
+            if current_rss > self.stats["peak_memory"]:
+                self.stats["peak_memory"] = current_rss
+                is_new_peak = True
 
-            if change > 0:
-                self._add_event(
-                    "allocation",
-                    change,
-                    f"RSS increased by {self._format_bytes(change)}",
-                    rss=current_rss,
-                )
-            elif change < 0:
-                self._add_event(
-                    "deallocation",
-                    change,
-                    f"RSS decreased by {self._format_bytes(abs(change))}",
-                    rss=current_rss,
-                )
-
+        if is_new_peak:
             self._add_event(
-                "sample",
-                0,
-                "Collected CPU telemetry sample.",
+                "peak",
+                change,
+                f"New CPU peak RSS: {self._format_bytes(current_rss)}",
                 rss=current_rss,
+                session_generation=generation,
+                session_id=session_id,
             )
 
-            last_rss = current_rss
-            self._flush_telemetry_sink()
+        if change > 0:
+            self._add_event(
+                "allocation",
+                change,
+                f"RSS increased by {self._format_bytes(change)}",
+                rss=current_rss,
+                session_generation=generation,
+                session_id=session_id,
+            )
+        elif change < 0:
+            self._add_event(
+                "deallocation",
+                change,
+                f"RSS decreased by {self._format_bytes(abs(change))}",
+                rss=current_rss,
+                session_generation=generation,
+                session_id=session_id,
+            )
+
+        self._add_event(
+            "sample",
+            0,
+            "Collected CPU telemetry sample.",
+            rss=current_rss,
+            session_generation=generation,
+            session_id=session_id,
+        )
 
     def _add_event(
         self,
@@ -437,9 +509,25 @@ class CPUMemoryTracker:
         metadata: Optional[Dict[str, Any]] = None,
         *,
         rss: int | None = None,
+        session_generation: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> None:
+        if self._is_stale(session_generation):
+            return
         if rss is None:
             rss = self._current_rss()
+        if self._is_stale(session_generation):
+            return
+        resolved_session_id = session_id
+        if resolved_session_id is None:
+            summary = self._session_summary
+            if summary is not None:
+                resolved_session_id = summary.session_id
+            elif session_generation is not None:
+                # A background sampler must never open a new session on its own.
+                return
+            else:
+                resolved_session_id = self._open_session().session_id
         event = TrackingEvent(
             timestamp=time.time(),
             event_type=event_type,
@@ -447,11 +535,7 @@ class CPUMemoryTracker:
             memory_reserved=rss,
             memory_change=memory_change,
             device_id=-1,
-            session_id=(
-                self._open_session().session_id
-                if self._session_summary is None
-                else self._session_summary.session_id
-            ),
+            session_id=resolved_session_id,
             context=context,
             job_id=self.distributed_identity["job_id"],
             rank=self.distributed_identity["rank"],
@@ -460,10 +544,12 @@ class CPUMemoryTracker:
             metadata=dict(metadata or {}),
         )
         with self._events_lock:
+            if self._is_stale(session_generation):
+                return
             if len(self.events) == self.max_events:
                 self._history_dropped_events += 1
             self.events.append(event)
-        self._append_to_telemetry_sink(event)
+        self._append_to_telemetry_sink(event, session_generation=session_generation)
 
     def enter_phase(
         self, name: str, *, metadata: Optional[Dict[str, Any]] = None
@@ -548,39 +634,50 @@ class CPUMemoryTracker:
             )
         )
 
-    def _append_to_telemetry_sink(self, event: TrackingEvent) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._telemetry_sink.append(self._telemetry_record_from_event(event))
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("append", exc)
+    def _append_to_telemetry_sink(
+        self, event: TrackingEvent, *, session_generation: Optional[int] = None
+    ) -> None:
+        # A closed sink takes a late record as a new session of its own, and
+        # the next session's sink refuses it and is then disabled: the
+        # session check and the write must not be split.
+        with self._sink_lock:
+            if self._telemetry_sink is None or self._is_stale(session_generation):
+                return
+            try:
+                self._telemetry_sink.append(self._telemetry_record_from_event(event))
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("append", exc)
 
-    def _flush_telemetry_sink(self, *, force: bool = False) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._telemetry_sink.flush(force=force)
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("flush", exc)
+    def _flush_telemetry_sink(
+        self, *, force: bool = False, session_generation: Optional[int] = None
+    ) -> None:
+        with self._sink_lock:
+            if self._telemetry_sink is None or self._is_stale(session_generation):
+                return
+            try:
+                self._telemetry_sink.flush(force=force)
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("flush", exc)
 
     def _close_telemetry_sink(self) -> None:
-        if self._telemetry_sink is None:
-            return
-        try:
-            self._close_sink_with_status(
-                self._telemetry_sink,
-                SESSION_STATUS_COMPLETED,
-            )
-            self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
-        except Exception as exc:
-            self._disable_telemetry_sink("close", exc)
-        else:
-            self._telemetry_sink = None
+        with self._sink_lock:
+            if self._telemetry_sink is None:
+                return
+            try:
+                self._close_sink_with_status(
+                    self._telemetry_sink,
+                    SESSION_STATUS_COMPLETED,
+                )
+                self._last_sink_diagnostics = self._telemetry_sink.get_diagnostics()
+            except Exception as exc:
+                self._disable_telemetry_sink("close", exc)
+            else:
+                self._telemetry_sink = None
 
     def _disable_telemetry_sink(self, operation: str, exc: Exception) -> None:
+        """Close the sink as incomplete after a failure; the caller holds _sink_lock."""
         sink = self._telemetry_sink
         if sink is None:
             return

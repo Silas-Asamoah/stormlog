@@ -362,6 +362,16 @@ def test_allocator_timeline_preserves_partial_counters(
 def test_build_distributed_model_includes_earliest_and_most_severe_indicators() -> None:
     events = [
         _make_event(
+            timestamp=0.5,
+            rank=0,
+            world_size=3,
+            allocated=10,
+            reserved=15,
+            used=15,
+            total=100,
+            context="baseline",
+        ),
+        _make_event(
             timestamp=1.0,
             rank=0,
             world_size=3,
@@ -404,6 +414,81 @@ def test_build_distributed_model_includes_earliest_and_most_severe_indicators() 
     assert indicators["most_severe"].rank == 2
     assert indicators["most_severe"].severity == "critical"
     assert indicators["most_severe"].signal == "alert:critical"
+
+
+def _shared_gpu_samples(*, growth: int = 0) -> list[TelemetryEvent]:
+    """One rank on a GPU where other processes hold 30% of the memory.
+
+    The first sample comes before the first allocation; the CUDA context, 6% of
+    the GPU, arrives with it. ``growth`` adds hidden memory at the last sample.
+    """
+    total = 10_000
+    others = 3_000
+    context = 600
+    events = [
+        _make_event(timestamp=0.5, rank=0, world_size=1, used=others, total=total)
+    ]
+    for index in range(1, 7):
+        used = 2_000 + others + context
+        if index == 6:
+            used += growth
+        events.append(
+            _make_event(
+                timestamp=float(index),
+                rank=0,
+                world_size=1,
+                allocated=1_500,
+                reserved=2_000,
+                used=used,
+                total=total,
+            )
+        )
+    return events
+
+
+def test_a_gpu_shared_with_other_processes_is_not_a_hidden_gap_breach() -> None:
+    model = build_distributed_model(_shared_gpu_samples())
+
+    assert model.indicators == []
+    assert not any(row.has_anomaly for row in model.rows)
+
+
+def test_hidden_gap_growth_after_the_first_allocation_is_a_breach() -> None:
+    model = build_distributed_model(_shared_gpu_samples(growth=600))
+    indicators = {indicator.kind: indicator for indicator in model.indicators}
+
+    assert indicators["earliest"].signal == "gap_ratio_breach"
+    assert indicators["earliest"].timestamp_ns == 6_000_000_000
+    assert "grew by 6.0%" in indicators["earliest"].details
+
+
+def test_negative_baseline_gap_does_not_trigger_false_gap_ratio_breach() -> None:
+    """A negative baseline reading clamps to zero so normal samples do not breach."""
+    total = 10_000
+    events = [
+        _make_event(
+            timestamp=1.0,
+            rank=0,
+            world_size=1,
+            allocated=1_500,
+            reserved=2_000,
+            used=1_000,  # gap = -1_000 (non-atomic free)
+            total=total,
+        ),
+        _make_event(
+            timestamp=2.0,
+            rank=0,
+            world_size=1,
+            allocated=1_500,
+            reserved=2_000,
+            used=2_100,  # gap = +100 (1% of device, well under 5% threshold)
+            total=total,
+        ),
+    ]
+    model = build_distributed_model(events)
+
+    assert model.indicators == []
+    assert not any(row.has_anomaly for row in model.rows)
 
 
 def test_build_distributed_model_surfaces_collective_attribution_signals() -> None:
@@ -487,6 +572,17 @@ def test_build_distributed_model_surfaces_phase_paths_in_rows_and_indicators() -
                     "sequence": 1,
                 }
             },
+        ),
+        _make_event(
+            timestamp=0.95,
+            session_id=session_id,
+            rank=0,
+            world_size=2,
+            allocated=10,
+            reserved=15,
+            used=15,
+            total=100,
+            context="baseline",
         ),
         _make_event(
             timestamp=1.0,

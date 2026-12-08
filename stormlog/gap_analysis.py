@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, List, Mapping, Sequence, cast
+from typing import Any, Callable, List, Mapping, Sequence, TypeVar, cast
 
 import numpy as np
 from scipy import stats
@@ -17,6 +17,44 @@ except ImportError:  # pragma: no cover - phase package may land in another slic
 from .telemetry import TelemetryEventLike
 
 _LOGGER = logging.getLogger(__name__)
+
+EventT = TypeVar("EventT", bound=TelemetryEventLike)
+
+
+def hidden_gap_bytes(event: TelemetryEventLike) -> int | None:
+    """Device memory outside the allocator: device used minus allocator reserved."""
+    if event.device_used_bytes is None or event.allocator_reserved_bytes is None:
+        return None
+    return event.device_used_bytes - event.allocator_reserved_bytes
+
+
+def hidden_gap_baseline_bytes(event: TelemetryEventLike) -> int:
+    """Non-negative baseline hidden gap for a baseline event.
+
+    Clamped at zero so a transient negative reading from non-atomic
+    allocator vs. device counter reads cannot inflate subsequent growth.
+    """
+    gap = hidden_gap_bytes(event)
+    return max(0, gap) if gap is not None else 0
+
+
+def from_hidden_gap_baseline(events: Sequence[EventT]) -> list[EventT]:
+    """Return the events with a hidden gap, from the baseline on.
+
+    The baseline is the first event in which the process holds allocator
+    memory. The rules that judge the hidden gap by its size measure its growth
+    above the baseline's gap, not the gap itself. On CUDA and ROCm the
+    device's used memory covers the whole GPU, so the gap holds the CUDA
+    context, library workspaces outside the allocator and any other process on
+    the GPU from the start: overhead, not an anomaly. Events before the
+    process holds allocator memory are left out, as the context arrives with
+    the first allocation.
+    """
+    with_gap = [event for event in events if hidden_gap_bytes(event) is not None]
+    for index, event in enumerate(with_gap):
+        if (event.allocator_reserved_bytes or 0) > 0:
+            return with_gap[index:]
+    return []
 
 
 @dataclass
@@ -33,6 +71,32 @@ class GapFinding:
     phase_attribution: PhaseAttribution | None = None
 
 
+def _sample_events(events: Sequence[TelemetryEventLike]) -> list[TelemetryEventLike]:
+    return [
+        event for event in events if str(event.event_type).strip().lower() == "sample"
+    ]
+
+
+def _gap_usable_events(
+    sample_events: Sequence[TelemetryEventLike],
+) -> list[TelemetryEventLike]:
+    return from_hidden_gap_baseline(
+        [
+            event
+            for event in sample_events
+            if event.device_total_bytes is not None and event.device_total_bytes > 0
+        ]
+    )
+
+
+def _allocator_fragmentation_events(
+    sample_events: Sequence[TelemetryEventLike],
+) -> list[TelemetryEventLike]:
+    return [
+        event for event in sample_events if (event.allocator_reserved_bytes or 0) > 0
+    ]
+
+
 def analyze_hidden_memory_gaps(
     events: Sequence[TelemetryEventLike],
     thresholds: Mapping[str, float],
@@ -40,66 +104,63 @@ def analyze_hidden_memory_gaps(
     remediation_by_classification: Mapping[str, List[str]],
     phase_resolver: PhaseReplayIndex | None = None,
 ) -> List[GapFinding]:
-    """Classify allocator-vs-device hidden memory gaps over time."""
-    gaps: List[float] = []
-    normalized: List[float] = []
-    timestamps_ns: List[int] = []
-    usable_events: List[TelemetryEventLike] = []
+    """Classify allocator-vs-device hidden memory gaps over time.
 
-    for event in events:
-        if str(event.event_type).strip().lower() != "sample":
-            continue
-        if event.device_total_bytes is None or event.device_total_bytes <= 0:
-            continue
-        if event.device_used_bytes is None or event.allocator_reserved_bytes is None:
-            continue
-        gap = event.device_used_bytes - event.allocator_reserved_bytes
-        gaps.append(float(gap))
-        normalized.append(gap / event.device_total_bytes)
-        timestamps_ns.append(event.timestamp_ns)
-        usable_events.append(event)
+    The spike and drift classifiers run only once the hidden gap has grown
+    above its baseline (see ``from_hidden_gap_baseline``) by
+    ``gap_ratio_threshold`` of the device. The fragmentation classifier reads
+    the allocator's split blocks, inside reserved memory and not in the gap,
+    so it runs either way.
+    """
+    sample_events = _sample_events(events)
+    usable_events = _gap_usable_events(sample_events)
+    gaps = [float(cast(int, hidden_gap_bytes(event))) for event in usable_events]
+    frag_candidates = _allocator_fragmentation_events(sample_events)
 
-    if len(gaps) < 3:
-        return []
-
-    threshold = thresholds["gap_ratio_threshold"]
-    if max(abs(value) for value in normalized) < threshold:
+    if len(usable_events) < 3 and len(frag_candidates) < 3:
         return []
 
     _LOGGER.debug(
-        "Running hidden-memory gap classifiers on %d samples", len(usable_events)
+        "Running hidden-memory gap classifiers on %d gap samples (%d allocator samples)",
+        len(usable_events),
+        len(frag_candidates),
     )
 
     findings: List[GapFinding] = []
-    findings.extend(
-        _detect_gap_transient_spikes(
-            events=usable_events,
-            gaps=gaps,
-            z_threshold=thresholds["gap_spike_zscore"],
-            remediation=remediation_by_classification.get("transient_spike", []),
-            phase_resolver=phase_resolver,
+    if (
+        len(usable_events) >= 3
+        and _gap_growth_ratio(usable_events, gaps) >= thresholds["gap_ratio_threshold"]
+    ):
+        findings.extend(
+            _detect_gap_transient_spikes(
+                events=usable_events,
+                gaps=gaps,
+                z_threshold=thresholds["gap_spike_zscore"],
+                remediation=remediation_by_classification.get("transient_spike", []),
+                phase_resolver=phase_resolver,
+            )
         )
-    )
-    findings.extend(
-        _detect_gap_persistent_drift(
-            events=usable_events,
-            gaps=gaps,
-            timestamps_ns=timestamps_ns,
-            drift_r_squared_threshold=thresholds["gap_drift_r_squared"],
-            format_memory=format_memory,
-            remediation=remediation_by_classification.get("persistent_drift", []),
-            phase_resolver=phase_resolver,
+        findings.extend(
+            _detect_gap_persistent_drift(
+                events=usable_events,
+                gaps=gaps,
+                timestamps_ns=[event.timestamp_ns for event in usable_events],
+                drift_r_squared_threshold=thresholds["gap_drift_r_squared"],
+                format_memory=format_memory,
+                remediation=remediation_by_classification.get("persistent_drift", []),
+                phase_resolver=phase_resolver,
+            )
         )
-    )
-    findings.extend(
-        _detect_gap_fragmentation_pattern(
-            events=usable_events,
-            gaps=gaps,
-            fragmentation_threshold=thresholds["gap_fragmentation_ratio"],
-            remediation=remediation_by_classification.get("fragmentation_like", []),
-            phase_resolver=phase_resolver,
+    if len(frag_candidates) >= 3:
+        findings.extend(
+            _detect_gap_fragmentation_pattern(
+                events=frag_candidates,
+                gaps=gaps,
+                fragmentation_threshold=thresholds["gap_fragmentation_ratio"],
+                remediation=remediation_by_classification.get("fragmentation_like", []),
+                phase_resolver=phase_resolver,
+            )
         )
-    )
 
     severity_order = {"critical": 0, "warning": 1, "info": 2}
     findings.sort(
@@ -111,6 +172,17 @@ def analyze_hidden_memory_gaps(
 
     _LOGGER.debug("Hidden-memory gap analysis produced %d finding(s)", len(findings))
     return findings
+
+
+def _gap_growth_ratio(
+    events: Sequence[TelemetryEventLike], gaps: Sequence[float]
+) -> float:
+    """The gap's largest growth above its baseline, as a share of the device."""
+    baseline = max(0.0, gaps[0])
+    return max(
+        (gap - baseline) / cast(int, event.device_total_bytes)
+        for event, gap in zip(events, gaps)
+    )
 
 
 def _detect_gap_transient_spikes(
@@ -260,7 +332,7 @@ def _detect_gap_fragmentation_pattern(
             evidence={
                 "avg_fragmentation_ratio": round(avg_frag, 4),
                 "max_fragmentation_ratio": round(max_frag, 4),
-                "avg_gap_bytes": round(float(np.mean(gaps)), 1),
+                "avg_gap_bytes": round(float(np.mean(gaps)), 1) if gaps else None,
                 "sample_count": len(frag_ratios),
             },
             description=(

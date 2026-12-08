@@ -563,29 +563,50 @@ class InferenceProfiler:
                 # Ctrl+C asyncio.run has cancelled them too, and a bare
                 # await would raise here and skip the rest of this block.
                 stop_sampling.set()
-                await _wait_for(sample_task)
                 try:
+                    await _wait_for(sample_task)
                     # The one optional step of the shutdown: a cancel that
                     # lands in this wait must not skip the steps after it.
                     if completed:
                         await self._wait_for_late_spans()
+                except BaseException:
+                    completed = False
+                    raise
                 finally:
                     stop_spans.set()
-                    await _wait_for(span_task)
-                    self._stop_span_receiver(writer)
-                    with self._ctrl_c.sync_mode():
+                    try:
+                        await _wait_for(span_task)
+                    except BaseException:
+                        completed = False
+                        raise
+                    finally:
                         try:
-                            # Before the capability records, so the export's
-                            # counts in them are final; synchronous, so a
-                            # cancellation cannot skip it, and an interrupt
-                            # inside it still finishes it.
-                            self._offer_capture_span(completed)
-                            self._close_export(completed)
+                            self._stop_span_receiver(writer)
+                        except BaseException:
+                            completed = False
+                            raise
                         finally:
-                            # Written on the way out of an interrupted run too,
-                            # so the artifact says what the engine exposed
-                            # before it says why the run stopped.
-                            self._write_capabilities(writer)
+                            with self._ctrl_c.sync_mode():
+                                try:
+                                    # Before the capability records, so the export's
+                                    # counts in them are final; synchronous, so a
+                                    # cancellation cannot skip it, and an interrupt
+                                    # inside it still finishes it.
+                                    self._offer_capture_span(completed)
+                                    self._close_export(completed)
+                                finally:
+                                    # Written on the way out of an interrupted run too,
+                                    # so the artifact says what the engine exposed
+                                    # before it says why the run stopped.
+                                    primary_error = sys.exc_info()[1]
+                                    try:
+                                        self._write_capabilities(writer)
+                                    except OSError as exc:
+                                        if primary_error is None:
+                                            raise
+                                        self._warn(
+                                            f"could not write capability records during shutdown: {exc}"
+                                        )
             # A Ctrl+C whose KeyboardInterrupt was lost ends the run here.
             self._ctrl_c.check()
 
@@ -769,8 +790,15 @@ class InferenceProfiler:
         if receiver is None:
             return
         receiver.stop()
+        primary_error = sys.exc_info()[1]
         for record in receiver.drain():
-            writer.append(record.to_record())
+            try:
+                writer.append(record.to_record())
+            except OSError as exc:
+                if primary_error is None:
+                    raise
+                self._warn(f"could not drain spans during shutdown: {exc}")
+                return
 
     async def _drain_spans_loop(
         self, *, writer: JsonlEventWriter, stop_event: asyncio.Event

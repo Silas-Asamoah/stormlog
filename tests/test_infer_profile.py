@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
+
 from stormlog.exit_codes import ExitCode
 from stormlog.infer.analysis import analyze_inference_events
 from stormlog.infer.cli import main as infer_main
@@ -1067,3 +1069,211 @@ def test_slow_samples_keep_the_sampling_rate(tmp_path: Path) -> None:
     asyncio.run(run())
     # Slots at 0, 0.4, ..., 2.0 s: five or six, never the four of 0.6 s steps.
     assert len(sampler.calls) >= 5
+
+
+def test_a_failing_sampler_still_stops_the_span_receiver_and_closes_the_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A system sampler that raises does not skip the rest of the shutdown."""
+    stopped = {"receiver_stopped": False, "export_closed": False}
+
+    class _FakeReceiver:
+        listen = "127.0.0.1:4318"
+        protobuf_available = True
+
+        def config_record(self) -> dict[str, Any]:
+            return {"listen": self.listen}
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            stopped["receiver_stopped"] = True
+
+        def drain(self) -> list[Any]:
+            return []
+
+        def capability_record(self) -> dict[str, Any]:
+            return {"received": 0}
+
+    out_path = tmp_path / "capture.jsonl"
+    config = ProfileConfig(
+        endpoint="http://127.0.0.1:8000",
+        model="test-model",
+        output_path=str(out_path),
+        concurrency=(1,),
+        input_tokens=(8,),
+        output_tokens=(4,),
+        request_count=1,
+        vllm_spans_listen="127.0.0.1:0",
+        vllm_spans_drain_seconds=0.0,
+    )
+    profiler = InferenceProfiler(config)
+    fake_receiver = _FakeReceiver()
+
+    monkeypatch.setattr(
+        profiler,
+        "_start_span_receiver",
+        lambda: setattr(profiler, "span_receiver", fake_receiver),
+    )
+    monkeypatch.setattr(profiler, "_start_export", lambda: None)
+    monkeypatch.setattr(profiler, "_write_run_records", lambda writer: None)
+    monkeypatch.setattr(profiler, "_write_capabilities", lambda writer: None)
+    monkeypatch.setattr(
+        profiler,
+        "_close_export",
+        lambda completed: stopped.__setitem__("export_closed", True),
+    )
+
+    async def _fast_case(**_kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+
+    async def _failing_sample_loop(**_kwargs: Any) -> None:
+        raise OSError("simulated disk full during system sample write")
+
+    monkeypatch.setattr(profiler, "_run_case", _fast_case)
+    monkeypatch.setattr(profiler, "_probe_after", lambda writer: asyncio.sleep(0))
+    monkeypatch.setattr(profiler, "_sample_system_loop", _failing_sample_loop)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        asyncio.run(profiler._capture(out_path))
+
+    assert stopped["receiver_stopped"] is True
+    assert stopped["export_closed"] is True
+
+
+def test_a_failing_span_task_marks_export_incomplete_and_reports_failed_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure in span draining after workload completion marks the capture failed."""
+    observed: dict[str, Any] = {
+        "receiver_stopped": False,
+        "offer_outcome": None,
+        "offer_error_type": None,
+        "close_completed": None,
+    }
+
+    class _FakeReceiver:
+        listen = "127.0.0.1:4318"
+        protobuf_available = True
+
+        def config_record(self) -> dict[str, Any]:
+            return {"listen": self.listen}
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            observed["receiver_stopped"] = True
+
+        def drain(self) -> list[Any]:
+            return []
+
+        def capability_record(self) -> dict[str, Any]:
+            return {"received": 0}
+
+    class _FakeExport:
+        observe = None
+
+        def offer_capture(
+            self, *, started_ns: int, outcome: str, error_type: str | None
+        ) -> None:
+            observed["offer_outcome"] = outcome
+            observed["offer_error_type"] = error_type
+
+    out_path = tmp_path / "capture.jsonl"
+    config = ProfileConfig(
+        endpoint="http://127.0.0.1:8000",
+        model="test-model",
+        output_path=str(out_path),
+        concurrency=(1,),
+        input_tokens=(8,),
+        output_tokens=(4,),
+        request_count=1,
+        vllm_spans_listen="127.0.0.1:0",
+        vllm_spans_drain_seconds=0.0,
+    )
+    profiler = InferenceProfiler(config)
+    fake_receiver = _FakeReceiver()
+    profiler.export = _FakeExport()  # type: ignore[assignment]
+
+    monkeypatch.setattr(
+        profiler,
+        "_start_span_receiver",
+        lambda: setattr(profiler, "span_receiver", fake_receiver),
+    )
+    monkeypatch.setattr(profiler, "_start_export", lambda: None)
+    monkeypatch.setattr(profiler, "_write_run_records", lambda writer: None)
+    monkeypatch.setattr(profiler, "_write_capabilities", lambda writer: None)
+    monkeypatch.setattr(
+        profiler,
+        "_close_export",
+        lambda completed: observed.__setitem__("close_completed", completed),
+    )
+
+    async def _fast_case(**_kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+
+    async def _ok_sample_loop(**_kwargs: Any) -> None:
+        return None
+
+    async def _failing_span_loop(**_kwargs: Any) -> None:
+        raise OSError("span drain write failed")
+
+    monkeypatch.setattr(profiler, "_run_case", _fast_case)
+    monkeypatch.setattr(profiler, "_probe_after", lambda writer: asyncio.sleep(0))
+    monkeypatch.setattr(profiler, "_sample_system_loop", _ok_sample_loop)
+    monkeypatch.setattr(profiler, "_drain_spans_loop", _failing_span_loop)
+
+    with pytest.raises(OSError, match="span drain write failed"):
+        asyncio.run(profiler._capture(out_path))
+
+    assert observed["receiver_stopped"] is True
+    assert observed["offer_outcome"] == "failed"
+    assert observed["offer_error_type"] == "OSError"
+    assert observed["close_completed"] is False
+
+
+def test_secondary_capability_write_oserror_does_not_mask_primary_sampler_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When disk-full kills sampling, secondary write failures do not hide it."""
+    warnings: list[str] = []
+    out_path = tmp_path / "capture.jsonl"
+    config = ProfileConfig(
+        endpoint="http://127.0.0.1:8000",
+        model="test-model",
+        output_path=str(out_path),
+        concurrency=(1,),
+        input_tokens=(8,),
+        output_tokens=(4,),
+        request_count=1,
+    )
+    profiler = InferenceProfiler(config, on_warning=warnings.append)
+
+    monkeypatch.setattr(profiler, "_start_span_receiver", lambda: None)
+    monkeypatch.setattr(profiler, "_start_export", lambda: None)
+    monkeypatch.setattr(profiler, "_write_run_records", lambda writer: None)
+    monkeypatch.setattr(profiler, "_close_export", lambda completed: None)
+
+    def _fail_capabilities(_writer: Any) -> None:
+        raise OSError("secondary disk full in capabilities")
+
+    async def _fast_case(**_kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+
+    async def _failing_sample_loop(**_kwargs: Any) -> None:
+        raise OSError("primary disk full in sampler")
+
+    monkeypatch.setattr(profiler, "_write_capabilities", _fail_capabilities)
+    monkeypatch.setattr(profiler, "_run_case", _fast_case)
+    monkeypatch.setattr(profiler, "_probe_after", lambda writer: asyncio.sleep(0))
+    monkeypatch.setattr(profiler, "_sample_system_loop", _failing_sample_loop)
+
+    with pytest.raises(OSError, match="primary disk full in sampler"):
+        asyncio.run(profiler._capture(out_path))
+
+    assert any("capability records" in msg for msg in warnings)
