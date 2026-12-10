@@ -587,3 +587,58 @@ def test_a_trace_with_cpu_events_but_no_gpu_activity_says_so(
         "the trace has 1 timed event but no GPU kernels, copies or memsets; "
         "the profiler may not have had CUPTI"
     ]
+
+
+def test_kineto_import_rejects_gzip_bomb_past_decompressed_cap(tmp_path: Path) -> None:
+    from stormlog.infer.trace_import import TraceFileCollector
+    from stormlog.infer.trace_kineto import TraceSizeLimitExceeded
+
+    # Highly compressible payload: tiny on disk, huge when decompressed.
+    padded = json.dumps(
+        {
+            "baseTimeNanoseconds": BASE_NS,
+            "traceEvents": [{"ph": "X", "name": "a" * (512 * 1024), "ts": 1, "dur": 1}],
+        }
+    ).encode("utf-8")
+    bomb = tmp_path / "bomb.pt.trace.json.gz"
+    with gzip.open(bomb, "wb") as handle:
+        handle.write(padded)
+    assert bomb.stat().st_size < 4096
+
+    with pytest.raises(TraceSizeLimitExceeded, match="size limit"):
+        load_kineto_trace(bomb, max_bytes=32 * 1024)
+
+    # TraceFileCollector enforces max_bytes on decompressed size too, not just
+    # compressed st_size, and safely registers without importing.
+    collector = TraceFileCollector([bomb], max_bytes=32 * 1024)
+    capture = collector.collect(run_id="run-1", session_id="session-1")
+    assert capture.events == ()
+    assert capture.summary is not None
+    assert capture.summary["traces"][0]["skipped"] == "max_bytes"
+
+
+def test_kineto_streaming_handles_trailing_base_time_and_multichunk_traces(
+    tmp_path: Path,
+) -> None:
+    # Put traceEvents before baseTimeNanoseconds and exceed one 64 KiB chunk.
+    events = [_launch("cudaLaunchKernel", 1, 10.0), _gpu("kernel", 1, 12.0, 5.0)]
+    events.extend(
+        {"ph": "i", "name": f"pad-{i}-" + ("x" * 120), "ts": float(i)}
+        for i in range(600)
+    )
+    payload = (
+        '{"traceEvents": '
+        + json.dumps(events)
+        + f', "baseTimeNanoseconds": {BASE_NS}, "trace_id": "late-header"}}'
+    )
+    assert len(payload) > 70_000
+    path = tmp_path / "late-header.pt.trace.json.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        handle.write(payload)
+
+    trace = load_kineto_trace(path)
+    assert trace.base_ns == BASE_NS
+    assert trace.trace_id == "late-header"
+    assert len(trace.gpu_events) == 1
+    assert trace.gpu_events[0].start_ns == BASE_NS + 12_000
+    assert trace.gpu_events[0].end_ns == BASE_NS + 17_000

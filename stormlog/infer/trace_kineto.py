@@ -20,15 +20,17 @@ activity.
 
 from __future__ import annotations
 
+import codecs
 import gzip
+import io
 import json
 import math
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from .. import __version__
 from .correlation_capture import CaptureCapabilities, TraceAttachment, TraceCapture
@@ -53,6 +55,24 @@ SUPPORTED = (
     "streams",
 )
 Detail = Literal["kernel", "launch"]
+DEFAULT_MAX_TRACE_BYTES = 512 * 1024 * 1024
+MAX_JSON_VALUE_CHARS = 32 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
+_HEADER_KEYS = frozenset(
+    {
+        "baseTimeNanoseconds",
+        "host_name",
+        "trace_id",
+        "distributedInfo",
+        "deviceProperties",
+        "vllm_version",
+        "cupti_version",
+    }
+)
+
+
+class TraceSizeLimitExceeded(ValueError):
+    """Raised when a Kineto trace exceeds the configured decompressed byte cap."""
 
 
 @dataclass(frozen=True)
@@ -137,19 +157,15 @@ class KinetoTrace:
         return {launch.pid for launch in self.launches.values()} | self.process_ids
 
 
-def load_kineto_trace(path: str | Path) -> KinetoTrace:
-    """Parse a plain or gzipped Kineto Chrome trace."""
-    document = _read_json(Path(path))
-    if not isinstance(document, dict) or not isinstance(
-        document.get("traceEvents"), list
-    ):
-        raise ValueError("not a Kineto trace: missing traceEvents")
-    trace = _trace_header(document)
-    complete_events = 0
-    for index, event in enumerate(document["traceEvents"]):
-        if isinstance(event, dict) and event.get("ph") == "X":
-            complete_events += 1
-            _add_checked_event(trace, event, index)
+def load_kineto_trace(
+    path: str | Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_TRACE_BYTES,
+) -> KinetoTrace:
+    """Stream-parse a plain or gzipped Kineto Chrome trace under a byte cap."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+    trace, complete_events = _stream_kineto_trace(Path(path), max_bytes=max_bytes)
     index_spans(trace)
     if complete_events and not trace.gpu_events:
         # Seen when another CUPTI client (Stormlog's helper, Nsight) held the
@@ -189,12 +205,13 @@ def import_kineto_trace(
     attachment: TraceAttachment | None = None,
     device_uuids: Mapping[int, str] | None = None,
     detail: Detail = "launch",
+    max_bytes: int = DEFAULT_MAX_TRACE_BYTES,
 ) -> TraceCapture:
     """Return activity references, capabilities, and a summary for one trace."""
     if detail not in ("kernel", "launch"):
         raise ValueError("detail must be 'kernel' or 'launch'")
     return capture_trace(
-        load_kineto_trace(path),
+        load_kineto_trace(path, max_bytes=max_bytes),
         path,
         run_id=run_id,
         session_id=session_id,
@@ -273,18 +290,227 @@ def _check_given_uuids(trace: KinetoTrace, given: Mapping[int, str]) -> None:
 # ---------------------------------------------------------------- parsing
 
 
-def _read_json(path: Path) -> Any:
-    """Load the trace; a truncated or corrupt file is a ``ValueError``."""
-    with path.open("rb") as handle:
-        magic = handle.read(2)
+class _BoundedBinaryReader:
+    """Read at most ``max_bytes`` bytes from a plain or gzipped trace stream."""
+
+    def __init__(self, stream: BinaryIO, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._total = 0
+
+    def read(self, size: int = _STREAM_CHUNK_BYTES) -> bytes:
+        remaining = self._max_bytes - self._total
+        chunk = self._stream.read(min(size, remaining + 1))
+        if not chunk:
+            return b""
+        self._total += len(chunk)
+        if self._total > self._max_bytes:
+            raise TraceSizeLimitExceeded(
+                f"trace exceeds decompressed size limit of {self._max_bytes} bytes"
+            )
+        return chunk
+
+
+class _JsonTokenStream:
+    """Incremental UTF-8 JSON value reader backed by a bounded byte stream."""
+
+    def __init__(
+        self,
+        reader: _BoundedBinaryReader,
+        *,
+        max_value_chars: int = MAX_JSON_VALUE_CHARS,
+    ) -> None:
+        self._reader = reader
+        self._utf8 = codecs.getincrementaldecoder("utf-8")()
+        self._decoder = json.JSONDecoder()
+        self._max_value_chars = max_value_chars
+        self._buf = ""
+        self._pos = 0
+        self._eof = False
+
+    def _refill(self) -> bool:
+        if self._eof:
+            return False
+        if self._pos:
+            self._buf = self._buf[self._pos :]
+            self._pos = 0
+        raw = self._reader.read(_STREAM_CHUNK_BYTES)
+        if not raw:
+            self._buf += self._utf8.decode(b"", final=True)
+            self._eof = True
+            return False
+        self._buf += self._utf8.decode(raw, final=False)
+        if len(self._buf) > self._max_value_chars:
+            raise TraceSizeLimitExceeded(
+                f"single JSON element exceeds {self._max_value_chars} characters"
+            )
+        return True
+
+    def skip_ws(self) -> None:
+        while True:
+            length = len(self._buf)
+            while self._pos < length and self._buf[self._pos] in " \t\r\n":
+                self._pos += 1
+            if self._pos < length or not self._refill():
+                return
+
+    def peek(self) -> str:
+        self.skip_ws()
+        return self._buf[self._pos] if self._pos < len(self._buf) else ""
+
+    def consume(self, expected: str) -> None:
+        if self.peek() != expected:
+            raise ValueError(f"expected {expected!r} while parsing Kineto trace")
+        self._pos += 1
+
+    def decode_value(self) -> Any:
+        self.skip_ws()
+        while True:
+            if self._pos >= len(self._buf):
+                if not self._refill():
+                    raise ValueError("unexpected end of Kineto trace JSON")
+                self.skip_ws()
+                continue
+            try:
+                value, end = self._decoder.raw_decode(self._buf, self._pos)
+            except json.JSONDecodeError as exc:
+                if self._refill():
+                    continue
+                raise ValueError(f"truncated or corrupt trace file: {exc}") from exc
+            if end == len(self._buf) and self._refill():
+                continue
+            self._pos = end
+            return value
+
+
+def _stream_kineto_trace(path: Path, *, max_bytes: int) -> tuple[KinetoTrace, int]:
+    """Incrementally parse top-level metadata and ``traceEvents`` from ``path``."""
     try:
-        if magic == b"\x1f\x8b":
-            with gzip.open(path, "rt", encoding="utf-8") as compressed:
-                return json.load(compressed)
-        with path.open(encoding="utf-8") as plain:
-            return json.load(plain)
+        with path.open("rb") as raw:
+            magic = raw.read(2)
+            raw.seek(0)
+            if magic == b"\x1f\x8b":
+                with gzip.GzipFile(fileobj=raw, mode="rb") as compressed:
+                    stream = _JsonTokenStream(
+                        _BoundedBinaryReader(compressed, max_bytes)  # type: ignore[arg-type]
+                    )
+                    return _parse_kineto_object(stream)
+            if raw.seek(0, io.SEEK_END) > max_bytes:
+                raise TraceSizeLimitExceeded(
+                    f"trace exceeds decompressed size limit of {max_bytes} bytes"
+                )
+            raw.seek(0)
+            stream = _JsonTokenStream(_BoundedBinaryReader(raw, max_bytes))
+            return _parse_kineto_object(stream)
+    except TraceSizeLimitExceeded:
+        raise
     except (EOFError, gzip.BadGzipFile, UnicodeDecodeError) as exc:
         raise ValueError(f"truncated or corrupt trace file: {exc}") from exc
+
+
+def _parse_kineto_object(stream: _JsonTokenStream) -> tuple[KinetoTrace, int]:
+    if stream.peek() != "{":
+        raise ValueError("not a Kineto trace: missing traceEvents")
+    stream.consume("{")
+    header: dict[str, Any] = {}
+    trace = _trace_header(header)
+    events_base_ns: int | None = None
+    saw_events = False
+    complete_events = 0
+
+    if stream.peek() != "}":
+        while True:
+            key = _read_object_key(stream)
+            if key == "traceEvents":
+                trace.base_ns = int(header.get("baseTimeNanoseconds") or 0)
+                events_base_ns = trace.base_ns
+                complete_events += _parse_trace_events(stream, trace)
+                saw_events = True
+            else:
+                _consume_header_value(stream, key, header)
+            if not _more_items(stream, "}"):
+                break
+    stream.consume("}")
+    if stream.peek():
+        raise ValueError("truncated or corrupt trace file: trailing content")
+    if not saw_events:
+        raise ValueError("not a Kineto trace: missing traceEvents")
+    _apply_trace_header(trace, header, events_base_ns or 0)
+    return trace, complete_events
+
+
+def _read_object_key(stream: _JsonTokenStream) -> str:
+    key = stream.decode_value()
+    if not isinstance(key, str):
+        raise ValueError("malformed Kineto trace object key")
+    stream.consume(":")
+    return key
+
+
+def _consume_header_value(
+    stream: _JsonTokenStream, key: str, header: dict[str, Any]
+) -> None:
+    value = stream.decode_value()
+    if key in _HEADER_KEYS:
+        header[key] = value
+
+
+def _more_items(stream: _JsonTokenStream, closing: str) -> bool:
+    nxt = stream.peek()
+    if nxt == ",":
+        stream.consume(",")
+        return True
+    if nxt == closing:
+        return False
+    raise ValueError(f"truncated or corrupt trace file: expected ',' or {closing!r}")
+
+
+def _parse_trace_events(stream: _JsonTokenStream, trace: KinetoTrace) -> int:
+    if stream.peek() != "[":
+        raise ValueError("not a Kineto trace: missing traceEvents")
+    stream.consume("[")
+    complete_events = 0
+    index = 0
+    if stream.peek() != "]":
+        while True:
+            event = stream.decode_value()
+            if isinstance(event, dict) and event.get("ph") == "X":
+                complete_events += 1
+                _add_checked_event(trace, event, index)
+            index += 1
+            nxt = stream.peek()
+            if nxt == ",":
+                stream.consume(",")
+                continue
+            if nxt == "]":
+                break
+            raise ValueError("truncated or corrupt trace file: expected ',' or ']'")
+    stream.consume("]")
+    return complete_events
+
+
+def _apply_trace_header(
+    trace: KinetoTrace, header: dict[str, Any], events_base_ns: int
+) -> None:
+    parsed = _trace_header(header)
+    delta = parsed.base_ns - events_base_ns
+    if delta:
+        trace.gpu_events = [
+            replace(
+                event,
+                start_ns=event.start_ns + delta,
+                end_ns=event.end_ns + delta,
+            )
+            for event in trace.gpu_events
+        ]
+    trace.base_ns = parsed.base_ns
+    trace.host = parsed.host
+    trace.trace_id = parsed.trace_id
+    trace.rank = parsed.rank
+    trace.world_size = parsed.world_size
+    trace.engine_version = parsed.engine_version
+    trace.cupti_version = parsed.cupti_version
+    trace.device_names = parsed.device_names
 
 
 def _add_checked_event(trace: KinetoTrace, event: dict[str, Any], index: int) -> None:
@@ -733,10 +959,12 @@ def _uuid_source(builder: _EventBuilder, event: GpuEvent) -> str | None:
 
 
 __all__ = [
+    "DEFAULT_MAX_TRACE_BYTES",
     "Detail",
     "GpuEvent",
     "IterationSpan",
     "LaunchCall",
+    "TraceSizeLimitExceeded",
     "capture_trace",
     "index_spans",
     "GpuLink",

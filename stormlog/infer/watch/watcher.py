@@ -866,7 +866,9 @@ async def _sleep_until(stop: asyncio.Event, seconds: float) -> None:
 
 def _own_root(root: Path) -> int:
     """Hold the root's lock exclusively, or refuse: another watcher has it."""
-    fd = os.open(root / LOCK_FILENAME, os.O_RDWR | os.O_CREAT, 0o600)
+    from ..._safe_fs import open_nofollow
+
+    fd = open_nofollow(root / LOCK_FILENAME, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -876,8 +878,10 @@ def _own_root(root: Path) -> int:
 
 
 def _write_ready(path: Path, session_id: str) -> None:
+    from ..._safe_fs import atomic_write_text
+
     try:
-        path.write_text(session_id + "\n", encoding="utf-8")
+        atomic_write_text(path, session_id + "\n", encoding="utf-8")
     except OSError:
         pass
 

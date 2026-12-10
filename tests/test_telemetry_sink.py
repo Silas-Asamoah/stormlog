@@ -1168,3 +1168,134 @@ def test_loading_a_sink_without_segments_says_so(tmp_path: Path) -> None:
     for path in (sink_dir, sink_dir / "manifest.json"):
         with pytest.raises(ValueError, match="retained no segments"):
             load_telemetry_sessions(path)
+
+
+def test_manifest_traversal_cannot_delete_or_resolve_outside_files(
+    tmp_path: Path,
+) -> None:
+    from stormlog.telemetry_sink import resolve_telemetry_sink_segment_paths
+
+    victim_rel = tmp_path / "victim-relative.txt"
+    victim_abs = tmp_path / "victim-absolute.txt"
+    victim_rel.write_text("keep relative", encoding="utf-8")
+    victim_abs.write_text("keep absolute", encoding="utf-8")
+
+    sink_dir = tmp_path / "sink"
+    sink_dir.mkdir()
+    (sink_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "format": "stormlog.append_only_telemetry_sink",
+                "sessions": [],
+                "segments": [
+                    {
+                        "filename": "../victim-relative.txt",
+                        "event_count": 1,
+                        "size_bytes": 10_000,
+                        "closed": True,
+                    },
+                    {
+                        "filename": str(victim_abs),
+                        "event_count": 1,
+                        "size_bytes": 10_000,
+                        "closed": True,
+                    },
+                    {
+                        "filename": "sub/segment-000001.jsonl",
+                        "event_count": 1,
+                        "size_bytes": 10_000,
+                        "closed": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = read_telemetry_sink_manifest(sink_dir)
+    assert manifest is not None
+    assert manifest.segments == []
+    assert resolve_telemetry_sink_segment_paths(sink_dir) == []
+
+    sink = AppendOnlyTelemetrySink(
+        TelemetrySinkConfig(
+            root_dir=sink_dir,
+            flush_every_events=1,
+            rollover_max_events=1,
+            retention_max_files=1,
+            write_rollups=False,
+        )
+    )
+    sink.append({"seq": 1})
+    sink.append({"seq": 2})
+    sink.close()
+
+    assert victim_rel.exists()
+    assert victim_rel.read_text(encoding="utf-8") == "keep relative"
+    assert victim_abs.exists()
+    assert victim_abs.read_text(encoding="utf-8") == "keep absolute"
+
+
+def test_symlink_segment_is_refused_for_read_and_write(tmp_path: Path) -> None:
+    from stormlog.telemetry_sink import resolve_telemetry_sink_segment_paths
+
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched\n", encoding="utf-8")
+
+    sink_dir = tmp_path / "sink"
+    sink_dir.mkdir()
+    link = sink_dir / "segment-000001.jsonl"
+    link.symlink_to(target)
+    (sink_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "format": "stormlog.append_only_telemetry_sink",
+                "sessions": [],
+                "segments": [
+                    {
+                        "filename": "segment-000001.jsonl",
+                        "event_count": 1,
+                        "size_bytes": 10,
+                        "closed": False,
+                        "session_id": "sess-1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert resolve_telemetry_sink_segment_paths(sink_dir) == []
+
+    sink = AppendOnlyTelemetrySink(
+        TelemetrySinkConfig(
+            root_dir=sink_dir,
+            flush_every_events=1,
+            write_rollups=False,
+        )
+    )
+    try:
+        with pytest.raises(OSError):
+            sink.append({"seq": 1, "session_id": "sess-1"})
+    finally:
+        sink._stop_flush_thread()
+    assert target.read_text(encoding="utf-8") == "untouched\n"
+
+    fresh_dir = tmp_path / "fresh-sink"
+    fresh_dir.mkdir()
+    (fresh_dir / "segment-000001.jsonl").symlink_to(target)
+    fresh_sink = AppendOnlyTelemetrySink(
+        TelemetrySinkConfig(
+            root_dir=fresh_dir,
+            flush_every_events=1,
+            write_rollups=False,
+        )
+    )
+    try:
+        with pytest.raises(OSError):
+            fresh_sink.append({"seq": 1})
+    finally:
+        fresh_sink._stop_flush_thread()
+    assert target.read_text(encoding="utf-8") == "untouched\n"

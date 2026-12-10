@@ -277,17 +277,16 @@ def materialize_html_file(
     file_name: str,
     output_root: Path | None,
 ) -> Path:
+    from .._safe_fs import atomic_write_text
+
     if output_root is not None:
         output_root.mkdir(parents=True, exist_ok=True)
         target_path = output_root / file_name
-        target_path.write_text(html_text, encoding="utf-8")
-        return target_path
+        return atomic_write_text(target_path, html_text, encoding="utf-8")
 
     temp_dir = Path(tempfile.mkdtemp(prefix="stormlog-wandb-"))
     target_path = temp_dir / file_name
-    target_path.write_text(html_text, encoding="utf-8")
-    target_path.chmod(0o600)
-    return target_path
+    return atomic_write_text(target_path, html_text, encoding="utf-8", mode=0o600)
 
 
 def _default_run_name(

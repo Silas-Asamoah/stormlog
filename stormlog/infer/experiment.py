@@ -66,6 +66,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .._safe_fs import atomic_write_text, open_nofollow
 from .describe_server import (
     DescribeOptions,
     describe_server,
@@ -288,7 +289,9 @@ def run_plan(
                 written += _not_run(plan, order, stopped, output_dir, on_event)
                 break
         report = sanitize_bundle(output_dir, env.secrets.values())
-        (output_dir / "sanitizer.json").write_text(json.dumps(report, indent=2) + "\n")
+        atomic_write_text(
+            output_dir / "sanitizer.json", json.dumps(report, indent=2) + "\n"
+        )
         return written
 
 
@@ -306,7 +309,7 @@ def _held(output: Path) -> Iterator[None]:
     """
     output.mkdir(parents=True, exist_ok=True)
     path = output / LOCK
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    fd = open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -494,12 +497,15 @@ def _prepare(plan: ExperimentPlan, order: RunOrder, output: Path, resume: bool) 
                 "the pre-registration changed since this experiment started"
             )
         return
-    plan_path.write_text(json.dumps(record, indent=2) + "\n")
+    atomic_write_text(plan_path, json.dumps(record, indent=2) + "\n")
     if plan.prereg is not None:
-        (output / "prereg.json").write_text(
-            json.dumps(plan.prereg, indent=2, sort_keys=True) + "\n"
+        atomic_write_text(
+            output / "prereg.json",
+            json.dumps(plan.prereg, indent=2, sort_keys=True) + "\n",
         )
-    (output / "order.json").write_text(json.dumps(order.to_record(), indent=2) + "\n")
+    atomic_write_text(
+        output / "order.json", json.dumps(order.to_record(), indent=2) + "\n"
+    )
 
 
 def _run_block(
@@ -629,8 +635,9 @@ def _decide_unhealthy(
             reason for reason in record["before_treatment"] if reason != NEVER_HEALTHY
         ]
     run_dir = Path(record["run_dir"])
-    (run_dir / "run.json").write_text(
-        json.dumps(record, indent=2, sort_keys=True) + "\n"
+    atomic_write_text(
+        run_dir / "run.json",
+        json.dumps(record, indent=2, sort_keys=True) + "\n",
     )
     _write_sums(run_dir)
 
@@ -893,8 +900,9 @@ def _finish_recorded(
         )
         rebuilt.notes.append("the runner was stopped after this attempt's state")
         record = rebuilt.to_record()
-        (leftover / "run.json").write_text(
-            json.dumps(record, indent=2, sort_keys=True) + "\n"
+        atomic_write_text(
+            leftover / "run.json",
+            json.dumps(record, indent=2, sort_keys=True) + "\n",
         )
     _write_sums(leftover)
     leftover.rename(final)
@@ -935,8 +943,9 @@ def _finish_interrupted(
         record.protocol(cause.reason, before_treatment=False)
         record.external_cause = cause.to_record()
     _append_run_state(_session_artifacts(leftover), record, label)
-    (leftover / "run.json").write_text(
-        json.dumps(record.to_record(), indent=2, sort_keys=True) + "\n"
+    atomic_write_text(
+        leftover / "run.json",
+        json.dumps(record.to_record(), indent=2, sort_keys=True) + "\n",
     )
     _write_sums(leftover)
     leftover.rename(final)
@@ -1143,8 +1152,9 @@ class _Run:
             order_broken=attempt > 1,
         )
         # Kept should the runner be killed before the attempt ends.
-        (self.dir / ATTEMPT).write_text(
-            json.dumps({"position_actual": started}, indent=2) + "\n"
+        atomic_write_text(
+            self.dir / ATTEMPT,
+            json.dumps({"position_actual": started}, indent=2) + "\n",
         )
         self.values: dict[str, Any] = {
             "run_dir": str(self.dir),
@@ -1183,8 +1193,9 @@ class _Run:
         model = self.env.model
         if model is None:
             return
-        (self.dir / "model_identity.json").write_text(
-            json.dumps(model.record(), indent=2, sort_keys=True) + "\n"
+        atomic_write_text(
+            self.dir / "model_identity.json",
+            json.dumps(model.record(), indent=2, sort_keys=True) + "\n",
         )
         changed = changed_files(model)
         if changed:
@@ -1196,8 +1207,9 @@ class _Run:
         self.record.settle()
         self._record_state()
         self._write_commands()
-        (self.dir / "run.json").write_text(
-            json.dumps(self.record.to_record(), indent=2, sort_keys=True) + "\n"
+        atomic_write_text(
+            self.dir / "run.json",
+            json.dumps(self.record.to_record(), indent=2, sort_keys=True) + "\n",
         )
         _write_sums(self.dir)
         self.dir.rename(self.final_dir)
@@ -1249,8 +1261,9 @@ class _Run:
         runs it again on a fresh server.
         """
         probe = probe_server(self.values["base_url"], mode=AUTO, phase=BEFORE)
-        (self.dir / "server-probe.json").write_text(
-            json.dumps(probe.to_record(session_id=self.label), indent=2) + "\n"
+        atomic_write_text(
+            self.dir / "server-probe.json",
+            json.dumps(probe.to_record(session_id=self.label), indent=2) + "\n",
         )
         if probe.incomplete:
             self.record.protocol("probe_incomplete", before_treatment=True)
@@ -1606,7 +1619,7 @@ class _Run:
 
     def _write_commands(self) -> None:
         lines = ["#!/bin/sh", f"# {self.label}", *self.commands]
-        (self.dir / "commands.sh").write_text("\n".join(lines) + "\n")
+        atomic_write_text(self.dir / "commands.sh", "\n".join(lines) + "\n")
 
 
 def _prelude(
@@ -1689,8 +1702,9 @@ def _prelude_ran(
         journal=directory / LAUNCHES,
     )
     cleanup = clean_up_after(launched)
-    (directory / "step-cleanup.json").write_text(
-        json.dumps(cleanup.to_record(), indent=2) + "\n"
+    atomic_write_text(
+        directory / "step-cleanup.json",
+        json.dumps(cleanup.to_record(), indent=2) + "\n",
     )
     ran = not timed_out and launched.exit_code in prelude.step.expect_exit
     return ran, not cleanup.verified
@@ -1709,8 +1723,9 @@ def _stop_prelude_server(
         since=server.identity,
         lasted_s=server.bound_s(),
     )
-    (directory / "cleanup.json").write_text(
-        json.dumps(cleanup.to_record(), indent=2) + "\n"
+    atomic_write_text(
+        directory / "cleanup.json",
+        json.dumps(cleanup.to_record(), indent=2) + "\n",
     )
     end_journaled(server, cleanup)
     return cleanup.verified
@@ -1807,6 +1822,9 @@ def _without_gpu(options: DescribeOptions) -> DescribeOptions:
     return replace(options, no_gpu=True)
 
 
+_HEALTH_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _wait_healthy(base_url: str, server: Launched, timeout_s: float) -> bool:
     """Whether ``/health`` answers 200 before the timeout from this launch:
     the server still runs, and listens on the port where that can be read,
@@ -1820,7 +1838,7 @@ def _wait_healthy(base_url: str, server: Launched, timeout_s: float) -> bool:
         if server.poll() is not None:
             return False
         try:
-            with urllib.request.urlopen(url + "/health", timeout=5) as response:
+            with _HEALTH_OPENER.open(url + "/health", timeout=5) as response:
                 answered = response.status == 200
         except (urllib.error.URLError, OSError):
             answered = False
@@ -1880,7 +1898,7 @@ def _write_sums(run_dir: Path) -> None:
         for path in sorted(run_dir.rglob("*"))
         if path.is_file() and path.name != SUMS
     ]
-    (run_dir / SUMS).write_text("\n".join(lines) + "\n")
+    atomic_write_text(run_dir / SUMS, "\n".join(lines) + "\n")
 
 
 __all__ = [

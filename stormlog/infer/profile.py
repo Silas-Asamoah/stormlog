@@ -766,7 +766,10 @@ class InferenceProfiler:
             return
         try:
             receiver = OtlpSpanReceiver(
-                listen=listen, session_id=self.session.session_id, run_id=self.run_id
+                listen=listen,
+                session_id=self.session.session_id,
+                run_id=self.run_id,
+                verify_active_run=True,
             )
             receiver.start()
         except OSError as exc:
@@ -1364,6 +1367,10 @@ class InferenceProfiler:
         case = request.case
         prompt = request.prompts.take(arrival.index)
         ids = self._trace_ids.get(request_id)
+        x_request_id = self._x_request_id(request_id)
+        register = getattr(self.span_receiver, "register_request", None)
+        if callable(register):
+            register(x_request_id, trace_id=ids.trace_id if ids is not None else None)
         headers = (
             {TRACEPARENT: traceparent(ids, self.config.export.trace_context)}
             if ids is not None
@@ -1379,7 +1386,7 @@ class InferenceProfiler:
                 output_tokens=case.output_tokens,
                 stream=self.config.stream,
                 stream_include_usage=self.config.stream_include_usage,
-                request_id=self._x_request_id(request_id),
+                request_id=x_request_id,
                 headers=headers,
                 on_sent=on_sent,
                 on_first_content=on_first_content,

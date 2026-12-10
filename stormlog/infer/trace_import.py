@@ -29,9 +29,11 @@ from .correlation_events import (
 from .errors import InferInputError, InferUsageError
 from .trace_cupti import load_cupti_trace
 from .trace_kineto import (
+    DEFAULT_MAX_TRACE_BYTES,
     SUPPORTED,
     Detail,
     KinetoTrace,
+    TraceSizeLimitExceeded,
     capture_trace,
     load_kineto_trace,
 )
@@ -228,7 +230,7 @@ class TraceFileCollector:
             # Registered so `import-trace` can import it later; not parsed now.
             return _registered_only(attachment, path, "max_bytes")
         try:
-            trace = _load(path, file_format)
+            trace = _load(path, file_format, max_bytes=self.max_bytes)
             uuids, by_pid, binding = self._device_uuids(trace, path)
             capture = capture_trace(
                 trace,
@@ -240,6 +242,10 @@ class TraceFileCollector:
                 detail=self.detail,
                 device_uuids_by_pid=by_pid,
             )
+        except TraceSizeLimitExceeded as exc:
+            if self.max_bytes is not None:
+                return _registered_only(attachment, path, "max_bytes")
+            raise InferInputError(f"{path}: {exc}") from exc
         except InferUsageError:
             raise
         except (ValueError, OSError) as exc:
@@ -326,7 +332,7 @@ def _shared_device_message(scope: str | None, index: int) -> str:
     )
 
 
-def _load(path: Path, file_format: str) -> KinetoTrace:
+def _load(path: Path, file_format: str, *, max_bytes: int | None = None) -> KinetoTrace:
     """Read a trace file in its detected ``file_format`` as the in-memory trace.
 
     Any format but Nsight Systems SQLite and Stormlog CUPTI is read as Kineto
@@ -336,7 +342,8 @@ def _load(path: Path, file_format: str) -> KinetoTrace:
         return load_nsys_sqlite(path)
     if file_format == "stormlog-cupti":
         return load_cupti_trace(path)
-    return load_kineto_trace(path)
+    limit = DEFAULT_MAX_TRACE_BYTES if max_bytes is None else max_bytes
+    return load_kineto_trace(path, max_bytes=limit)
 
 
 def _registered_only(
