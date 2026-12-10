@@ -236,7 +236,10 @@ class _DeadlineHTTPSHandler(_DeadlineOpen, urllib.request.HTTPSHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _NoRedirect(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler()
+    urllib.request.ProxyHandler({}),
+    _NoRedirect(),
+    _DeadlineHTTPHandler(),
+    _DeadlineHTTPSHandler(),
 )
 
 

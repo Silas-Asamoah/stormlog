@@ -1807,6 +1807,9 @@ def _without_gpu(options: DescribeOptions) -> DescribeOptions:
     return replace(options, no_gpu=True)
 
 
+_HEALTH_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _wait_healthy(base_url: str, server: Launched, timeout_s: float) -> bool:
     """Whether ``/health`` answers 200 before the timeout from this launch:
     the server still runs, and listens on the port where that can be read,
@@ -1820,7 +1823,7 @@ def _wait_healthy(base_url: str, server: Launched, timeout_s: float) -> bool:
         if server.poll() is not None:
             return False
         try:
-            with urllib.request.urlopen(url + "/health", timeout=5) as response:
+            with _HEALTH_OPENER.open(url + "/health", timeout=5) as response:
                 answered = response.status == 200
         except (urllib.error.URLError, OSError):
             answered = False
