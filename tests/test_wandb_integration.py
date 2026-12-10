@@ -742,3 +742,48 @@ def test_export_uses_active_wandb_run_without_creating_another(
     assert fake_wandb.init_calls == []
     assert active_run.finished is False
     assert active_run.summary["stormlog_peak_memory_bytes"] == 128
+
+
+def test_wandb_tracking_export_scrubs_context_and_collector_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_wandb = _FakeWandbModule()
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    bearer = "supersecretbearertoken999"
+    hf_token = "hf_ABCDEFGHIJKLMNOPQRSTUVWX"
+    err_secret = "dbpass1234567890"
+
+    export_tracking_run_to_wandb(
+        wandb_config_from_namespace(Namespace(wandb=True)),
+        command_name="stormlog-track",
+        session_summary=create_session_summary(source="stormlog.tracker"),
+        stats={
+            "peak_memory": 128,
+            "collector_last_error": f"https://admin:{err_secret}@db.internal/status failed",
+        },
+        events=[
+            {
+                "timestamp": 1.0,
+                "event_type": "warning",
+                "context": f"Authorization: Bearer {bearer} token={hf_token}",
+                "memory_allocated": 128,
+            }
+        ],
+    )
+
+    run = fake_wandb.created_runs[0]
+    summary_err = str(run.summary["stormlog_collector_last_error"])
+    assert err_secret not in summary_err
+    assert "<redacted>" in summary_err
+
+    serialized = repr(run.logged)
+    for payload in run.logged:
+        for value in payload.values():
+            if isinstance(value, _FakeHtml):
+                serialized += value.html
+            elif isinstance(value, _FakeTable):
+                serialized += repr(value.data)
+    assert bearer not in serialized
+    assert hf_token not in serialized
+    assert "<redacted>" in serialized

@@ -828,3 +828,41 @@ def test_memory_plots_are_logged_when_matplotlib_is_available(
         "stormlog_memory_timeline.png",
         "stormlog_memory_utilization.png",
     }
+
+
+def test_mlflow_tracking_export_scrubs_context_and_collector_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_mlflow = _install_fake_mlflow(monkeypatch)
+    _block_matplotlib(monkeypatch)
+
+    bearer = "mlflowsecretbearertoken999"
+    sk_key = "sk-proj1234567890abcdefghij"
+    err_secret = "mlflowpass987654321"
+
+    export_tracking_run_to_mlflow(
+        mlflow_config_from_namespace(Namespace(mlflow=True)),
+        command_name="stormlog-track",
+        session_summary=create_session_summary(source="stormlog.tracker"),
+        stats={
+            "peak_memory": 128,
+            "collector_last_error": f"https://user:{err_secret}@collector.local/v1",
+        },
+        events=[
+            {
+                "timestamp": 1.0,
+                "event_type": "error",
+                "context": f"Authorization: Bearer {bearer} api_key={sk_key}",
+                "memory_allocated": 256,
+            }
+        ],
+    )
+
+    err_tag = str(fake_mlflow.tags["stormlog_collector_last_error"])
+    assert err_secret not in err_tag
+    assert "<redacted>" in err_tag
+
+    payloads = repr(fake_mlflow.tables) + repr(fake_mlflow.texts)
+    assert bearer not in payloads
+    assert sk_key not in payloads
+    assert "<redacted>" in payloads
