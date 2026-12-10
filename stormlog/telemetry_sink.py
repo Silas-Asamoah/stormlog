@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import stat
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
+from ._safe_fs import atomic_write_text
 from .collector_health import collector_retry_delay_seconds
 from .session import (
     SESSION_STATUS_COMPLETED,
@@ -31,6 +34,10 @@ MANIFEST_FILENAME = "manifest.json"
 SEGMENT_PREFIX = "segment-"
 SEGMENT_SUFFIX = ".jsonl"
 SINK_SCHEMA_VERSION = 2
+_SEGMENT_FILENAME_RE = re.compile(
+    rf"^{re.escape(SEGMENT_PREFIX)}[0-9]+{re.escape(SEGMENT_SUFFIX)}$"
+)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _LOGGER = logging.getLogger(__name__)
 # How much of a segment the repair of its last line reads at a time.
 _TAIL_CHUNK_BYTES = 64 * 1024
@@ -408,18 +415,27 @@ class AppendOnlyTelemetrySink:
             if removable is None:
                 return
 
-            path = self.root_dir / removable.filename
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                # Kept, and retried at the next flush.
-                self._record_flush_failure_locked(exc, time.monotonic())
-                if not self._bounded:
-                    raise
+            if not self._unlink_removable_locked(removable):
                 return
             self._segments.remove(removable)
             self._pruned_segment_count += 1
             self._pruned_bytes += removable.size_bytes
+
+    def _unlink_removable_locked(self, removable: TelemetrySinkSegment) -> bool:
+        path = _resolve_segment_path(self.root_dir, removable.filename)
+        if path is None:
+            return True
+        try:
+            if path.is_symlink():
+                raise OSError(f"refusing to unlink symlink segment: {path.name}")
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            # Kept, and retried at the next flush.
+            self._record_flush_failure_locked(exc, time.monotonic())
+            if not self._bounded:
+                raise
+            return False
+        return True
 
     def _current_segment(self) -> TelemetrySinkSegment | None:
         if not self._segments:
@@ -476,14 +492,21 @@ class AppendOnlyTelemetrySink:
 
     def _ensure_fd_locked(self, current: TelemetrySinkSegment) -> int:
         if self._fd is None:
+            segment_path = _require_segment_path(self.root_dir, current.filename)
             if not self._finish_cut_back_locked(current):
-                segment_path = self.root_dir / current.filename
                 self._recover_segment_tail_locked(segment_path, current)
-            self._fd = os.open(
-                self.root_dir / current.filename,
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            fd = os.open(
+                segment_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW,
                 0o666,
             )
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"segment is not a regular file: {segment_path.name}")
+            except BaseException:
+                os.close(fd)
+                raise
+            self._fd = fd
         return self._fd
 
     def _finish_cut_back_locked(self, current: TelemetrySinkSegment) -> bool:
@@ -493,11 +516,12 @@ class AppendOnlyTelemetrySink:
         if self._pending_cut_back is None:
             return False
         filename, size = self._pending_cut_back
-        path = self.root_dir / filename
+        path = _resolve_segment_path(self.root_dir, filename)
+        if path is None:
+            self._pending_cut_back = None
+            return False
         try:
-            cut = path.stat().st_size >= size  # never extended with zeros
-            if cut:
-                os.truncate(path, size)
+            cut = _truncate_regular_segment(path, size)
         except FileNotFoundError:
             cut = False
         # Any other error is a failed flush, and the cut-back stays pending.
@@ -578,9 +602,11 @@ class AppendOnlyTelemetrySink:
             ],
             "segments": [asdict(segment) for segment in self._segments],
         }
-        temp_path = self._manifest_path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        temp_path.replace(self._manifest_path)
+        atomic_write_text(
+            self._manifest_path,
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     def _diagnostics_locked(self) -> dict[str, int]:
         retained_bytes = sum(segment.size_bytes for segment in self._segments)
@@ -645,6 +671,8 @@ class AppendOnlyTelemetrySink:
         segment_path: Path,
         current: TelemetrySinkSegment,
     ) -> None:
+        if segment_path.is_symlink():
+            raise OSError(f"refusing to recover symlink segment: {segment_path.name}")
         if not segment_path.exists():
             current.event_count = 0
             current.size_bytes = 0
@@ -653,7 +681,7 @@ class AppendOnlyTelemetrySink:
         size = _whole_lines_size(segment_path)
         if size < segment_path.stat().st_size:
             # In place: rewriting the file would risk the whole lines too.
-            os.truncate(segment_path, size)
+            _truncate_regular_segment(segment_path, size)
 
         current.size_bytes = size
         current.event_count = self._count_records(segment_path)
@@ -829,8 +857,58 @@ def read_telemetry_sink_manifest(path: str | Path) -> TelemetrySinkManifest | No
     )
 
 
+def _is_safe_segment_filename(filename: str) -> bool:
+    """Return True only for a plain direct segment filename under root_dir."""
+    if not filename or "/" in filename or "\\" in filename or "\x00" in filename:
+        return False
+    if Path(filename).name != filename:
+        return False
+    return bool(_SEGMENT_FILENAME_RE.fullmatch(filename))
+
+
+def _resolve_segment_path(root: Path, filename: str) -> Path | None:
+    """Resolve ``filename`` strictly to a direct child of ``root``."""
+    if not _is_safe_segment_filename(filename):
+        return None
+    root_real = root.resolve()
+    candidate = root / filename
+    if candidate.is_symlink():
+        return None
+    if candidate.resolve().parent != root_real:
+        return None
+    return candidate
+
+
+def _require_segment_path(root: Path, filename: str) -> Path:
+    resolved = _resolve_segment_path(root, filename)
+    if resolved is None:
+        raise OSError(f"refusing unsafe telemetry segment path: {filename!r}")
+    return resolved
+
+
+def _truncate_regular_segment(path: Path, size: int) -> bool:
+    """Truncate a regular, non-symlink segment to ``size`` if larger."""
+    fd = os.open(path, os.O_WRONLY | _O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"segment is not a regular file: {path.name}")
+        if info.st_size < size:
+            return False
+        os.ftruncate(fd, size)
+        return True
+    finally:
+        os.close(fd)
+
+
 def _discover_segment_paths(root_dir: Path) -> list[Path]:
-    return sorted(root_dir.glob(f"{SEGMENT_PREFIX}*{SEGMENT_SUFFIX}"))
+    return sorted(
+        path
+        for path in root_dir.glob(f"{SEGMENT_PREFIX}*{SEGMENT_SUFFIX}")
+        if _is_safe_segment_filename(path.name)
+        and not path.is_symlink()
+        and path.is_file()
+    )
 
 
 def _merge_segment_paths(
@@ -865,7 +943,7 @@ def _manifest_segments(payload: Mapping[str, Any]) -> list[TelemetrySinkSegment]
         if not isinstance(raw_segment, Mapping):
             continue
         filename = raw_segment.get("filename")
-        if not isinstance(filename, str):
+        if not isinstance(filename, str) or not _is_safe_segment_filename(filename):
             continue
         try:
             segments.append(
@@ -898,11 +976,12 @@ def _manifest_segments(payload: Mapping[str, Any]) -> list[TelemetrySinkSegment]
 def _manifest_segment_paths(
     root: Path, manifest: TelemetrySinkManifest | None
 ) -> list[Path]:
-    return [
-        root / segment.filename
-        for segment in (manifest.segments if manifest is not None else [])
-        if (root / segment.filename).exists()
-    ]
+    paths: list[Path] = []
+    for segment in manifest.segments if manifest is not None else []:
+        resolved = _resolve_segment_path(root, segment.filename)
+        if resolved is not None and resolved.is_file():
+            paths.append(resolved)
+    return paths
 
 
 __all__ = [

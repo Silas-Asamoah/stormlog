@@ -26,6 +26,7 @@ from .._wandb.tracking import (
     event_int_value,
     event_timestamp_seconds,
     event_value,
+    scrub_tracking_text,
     tracking_metrics,
     tracking_summary_fields,
     tracking_timeline_rows,
@@ -139,7 +140,7 @@ def log_alerts_table(
             [
                 event_timestamp_seconds(event),
                 event_type,
-                event_value(event, "context"),
+                scrub_tracking_text(event_value(event, "context")),
                 event_int_value(event, "memory_allocated", "allocator_allocated_bytes"),
                 event_int_value(event, "memory_reserved", "allocator_reserved_bytes"),
                 event_int_value(event, "memory_change", "allocator_change_bytes"),

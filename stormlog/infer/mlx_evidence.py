@@ -12,12 +12,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from .._safe_fs import atomic_write_text
 from .errors import InferInputError
 from .host_clock import is_boot_qualified, wall_clock_domain
 from .omlx_stats import validate_stats_record
@@ -244,13 +244,11 @@ def write_manifest(root: Path, manifest: Mapping[str, Any]) -> Path:
     """Validate, then replace the manifest atomically."""
     validate_manifest(manifest)
     target = root / MANIFEST_NAME
-    temporary = root / (MANIFEST_NAME + ".tmp")
-    temporary.write_text(
+    return atomic_write_text(
+        target,
         json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    os.replace(temporary, target)
-    return target
 
 
 # --- manifest validation ---------------------------------------------------

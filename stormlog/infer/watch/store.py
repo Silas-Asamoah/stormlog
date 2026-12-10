@@ -50,7 +50,6 @@ from .disk import (
     DiskBudget,
     StoreLimits,
     bytes_on_disk,
-    write_all,
 )
 
 BUNDLE_FORMAT = "stormlog.infer.incident_bundle"
@@ -865,15 +864,10 @@ def _replace_manifest(bundle: Path, manifest: BundleManifest) -> None:
 
 def _stage_manifest(bundle: Path, manifest: BundleManifest) -> Path:
     """The manifest written and fsynced beside the real one, not yet named."""
-    temporary = bundle / (MANIFEST_FILENAME + ".tmp")
+    from ..._safe_fs import stage_bytes
+
     data = (json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + "\n").encode()
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        write_all(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    return temporary
+    return stage_bytes(bundle / MANIFEST_FILENAME, data, mode=0o600, fsync=True)
 
 
 def _describe_files(
@@ -974,7 +968,9 @@ def _free_bytes(path: Path) -> int:
 
 def _own(root: Path) -> int:
     """The store root's lock, held exclusively for the store's lifetime."""
-    fd = os.open(root / STORE_LOCK_FILENAME, os.O_RDWR | os.O_CREAT, 0o600)
+    from ..._safe_fs import open_nofollow
+
+    fd = open_nofollow(root / STORE_LOCK_FILENAME, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -985,7 +981,9 @@ def _own(root: Path) -> int:
 
 def _pin(bundle: Path) -> int:
     """The bundle's lock, held shared, as a reader holds it."""
-    fd = os.open(bundle / LOCK_FILENAME, os.O_RDONLY | os.O_CREAT, 0o600)
+    from ..._safe_fs import open_nofollow
+
+    fd = open_nofollow(bundle / LOCK_FILENAME, os.O_RDONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
     except BaseException:
@@ -997,9 +995,11 @@ def _pin(bundle: Path) -> int:
 @contextlib.contextmanager
 def _exclusive(bundle: Path) -> Iterator[None]:
     """Hold the bundle's lock exclusively, or raise ``BlockingIOError`` at once."""
+    from ..._safe_fs import open_nofollow
+
     lock = bundle / LOCK_FILENAME
     try:
-        fd = os.open(lock, os.O_RDONLY)
+        fd = open_nofollow(lock, os.O_RDONLY)
     except FileNotFoundError:
         yield  # no lock file: nothing can be reading through the helper
         return

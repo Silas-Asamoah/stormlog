@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import pickle
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..attributed_viz import render_attributed_wandb_preview_html
 from ..cuda_native_debug import (
     ALLOCATION_ATTRIBUTION_FILENAME,
     DEBUG_METADATA_FILENAME,
-    SNAPSHOT_PICKLE_FILENAME,
     TENSOR_ATTRIBUTION_FILENAME,
     TRACE_HTML_ANNOTATED_FILENAME,
     TRACE_HTML_FILENAME,
@@ -73,26 +70,7 @@ def log_attribution_outputs(
 
 
 def build_attribution_preview_html(root: Path) -> str:
-    snapshot_path = root / SNAPSHOT_PICKLE_FILENAME
-    tensor_index = read_json_if_exists(root / TENSOR_ATTRIBUTION_FILENAME)
-    if snapshot_path.exists() and isinstance(tensor_index, Mapping):
-        try:
-            with snapshot_path.open("rb") as handle:
-                snapshot = pickle.load(handle)
-        except (
-            OSError,
-            EOFError,
-            pickle.UnpicklingError,
-            ValueError,
-            TypeError,
-            AttributeError,
-        ):
-            pass
-        else:
-            return render_attributed_wandb_preview_html(
-                snapshot,
-                dict(tensor_index),
-            )
+    """Build an inline preview exclusively from non-executable JSON metadata."""
     return render_compact_attribution_summary_html(
         tensor_attribution_rows(root / TENSOR_ATTRIBUTION_FILENAME),
         read_json_if_exists(root / DEBUG_METADATA_FILENAME),
@@ -122,7 +100,7 @@ def render_compact_attribution_summary_html(
         for row in offenders
     )
     note = (
-        "Snapshot data was unavailable for this inline preview. "
+        "Allocator snapshot data is excluded from this inline preview. "
         "Download the attribution artifact for the full interactive explorer."
     )
     return f"""<!DOCTYPE html>

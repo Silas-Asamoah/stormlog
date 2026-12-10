@@ -113,10 +113,11 @@ def test_the_wheel_lists_the_static_files(wheel: Path) -> None:
 
 def test_vendored_files_ship_too(tmp_path: Path) -> None:
     # The frontend vendors Preact and htm under static/vendor/; the
-    # "studio/static/*" pattern also matches that directory.
+    # "studio/static/vendor/*" pattern ships that directory, including a
+    # file added there later.
     source = _copy_sources(tmp_path / "source")
     static = source / "stormlog" / "studio" / "static"
-    (static / "vendor").mkdir()
+    (static / "vendor").mkdir(exist_ok=True)
     (static / "vendor" / "lib.js").write_text("export {};\n")
     built = _build(source, tmp_path / "dist")
     with zipfile.ZipFile(built) as archive:

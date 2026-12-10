@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Union
 
+import psutil
 import torch
+
+from .nvml_memory import NvmlDeviceMemory, cuda_device_uuid, open_device_memory
+
+
+def _detect_physical_unified_memory_bytes() -> Optional[int]:
+    """Return physical system/unified memory size in bytes when detectable."""
+    try:
+        total = int(psutil.virtual_memory().total)
+        if total > 0:
+            return total
+    except Exception:
+        pass
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        total = int(page_size) * int(phys_pages)
+        if total > 0:
+            return total
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            total = int(proc.stdout.strip())
+            if total > 0:
+                return total
+        except Exception:
+            pass
+    return None
 
 
 @dataclass(frozen=True)
@@ -300,8 +339,53 @@ def _resolve_device(device: Union[str, int, torch.device, None]) -> torch.device
     return device
 
 
+def _has_cuda_context(device_index: int) -> Optional[bool]:
+    """Whether this process already holds a CUDA context, or None if unknown."""
+    has_primary_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
+    if has_primary_context is None:
+        return None
+    try:
+        return bool(has_primary_context(device_index))
+    except Exception:
+        return None
+
+
+def _open_nvml_device_memory(device_index: int) -> Optional[NvmlDeviceMemory]:
+    """NVML's reader for a CUDA device, found by the UUID CUDA gives it.
+
+    The UUID, not the index, names the device: CUDA_VISIBLE_DEVICES renumbers
+    devices for CUDA but not for NVML. torch's device properties give the
+    UUID; where an older torch's do not, the CUDA driver does.
+    """
+    try:
+        uuid = getattr(torch.cuda.get_device_properties(device_index), "uuid", None)
+    except Exception:
+        return None
+    name = cuda_device_uuid(device_index) if uuid is None else str(uuid)
+    if name is None:
+        return None
+    return open_device_memory(name)
+
+
+def _mark_partial(
+    partial_fields: list[str],
+    errors: dict[str, str],
+    fields: tuple[str, ...],
+    message: str,
+) -> None:
+    partial_fields.extend(fields)
+    for name in fields:
+        errors[name] = message
+
+
 class CudaDeviceCollector(DeviceMemoryCollector):
-    """Collector for NVIDIA CUDA runtime memory counters."""
+    """Collector for NVIDIA CUDA runtime memory counters.
+
+    Device used, free and total describe the whole device, every process on
+    it included. They come from NVML, which needs no CUDA context, or else
+    from CUDA on a device where this process already holds a context.
+    Sampling never creates a context.
+    """
 
     telemetry_collector = "stormlog.cuda_tracker"
 
@@ -309,6 +393,8 @@ class CudaDeviceCollector(DeviceMemoryCollector):
         self.device = _resolve_device(device)
         if self.device.type != "cuda":
             raise ValueError("CUDA collector requires a CUDA device")
+        self._nvml_opened = False
+        self._nvml_memory: Optional[NvmlDeviceMemory] = None
 
     def name(self) -> str:
         return "cuda"
@@ -338,34 +424,27 @@ class CudaDeviceCollector(DeviceMemoryCollector):
                 core_error=str(exc),
             )
 
-        used = max(allocated, reserved)
-        total: Optional[int] = None
-        free: Optional[int] = None
-        active: Optional[int] = None
-        inactive: Optional[int] = None
         partial_fields: list[str] = []
         errors: dict[str, str] = {}
-
-        try:
-            total = int(torch.cuda.get_device_properties(self.device).total_memory)
-            free = max(total - used, 0)
-        except Exception as exc:
-            message = str(exc)
-            partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-            errors["device_total_bytes"] = message
-            errors["device_free_bytes"] = message
-
+        used, free, total = self._device_memory(
+            device_index,
+            partial_fields,
+            errors,
+            has_allocation=(allocated > 0 or reserved > 0),
+        )
+        active: Optional[int] = None
+        inactive: Optional[int] = None
         try:
             stats = torch.cuda.memory_stats(self.device)
             active = int(stats.get("active_bytes.all.current", 0))
             inactive = int(stats.get("inactive_split_bytes.all.current", 0))
         except Exception as exc:
-            message = str(exc)
-            partial_fields.extend(
-                ["allocator_active_bytes", "allocator_inactive_bytes"]
+            _mark_partial(
+                partial_fields,
+                errors,
+                ("allocator_active_bytes", "allocator_inactive_bytes"),
+                str(exc),
             )
-            errors["allocator_active_bytes"] = message
-            errors["allocator_inactive_bytes"] = message
 
         return DeviceMemorySampleResult(
             sample=DeviceMemorySample(
@@ -381,6 +460,69 @@ class CudaDeviceCollector(DeviceMemoryCollector):
             partial_fields=tuple(dict.fromkeys(partial_fields)),
             errors=errors,
         )
+
+    def _device_memory(
+        self,
+        device_index: int,
+        partial_fields: list[str],
+        errors: dict[str, str],
+        *,
+        has_allocation: bool = False,
+    ) -> tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return the device's used, free and total bytes, None where unread."""
+        try:
+            total, free = self._read_device_memory(
+                device_index, has_allocation=has_allocation
+            )
+        except Exception as exc:
+            _mark_partial(
+                partial_fields,
+                errors,
+                ("device_used_bytes", "device_free_bytes"),
+                str(exc),
+            )
+        else:
+            return max(total - free, 0), free, total
+        try:
+            total = int(torch.cuda.get_device_properties(self.device).total_memory)
+        except Exception as exc:
+            _mark_partial(partial_fields, errors, ("device_total_bytes",), str(exc))
+            return None, None, None
+        return None, None, total
+
+    def _no_context_error(self, device_index: int) -> str:
+        return (
+            f"cuda:{device_index} has no CUDA context in this process yet, "
+            "and reading its memory without NVML would create one"
+        )
+
+    def _read_device_memory(
+        self, device_index: int, *, has_allocation: bool = False
+    ) -> tuple[int, int]:
+        """Return the device's total and free bytes, or raise.
+
+        CUDA reads them only through a context on the device, and creates one
+        on a device that has none: a few hundred MB of the device's memory,
+        held until the process exits. So without NVML, a device this process
+        has not used yet stays unread.
+        """
+        nvml_memory = self._nvml_device_memory(device_index)
+        if nvml_memory is not None:
+            return nvml_memory.read()
+        has_context = _has_cuda_context(device_index)
+        if has_context is None:
+            has_context = has_allocation
+        if not has_context:
+            raise RuntimeError(self._no_context_error(device_index))
+        raw_free, raw_total = torch.cuda.mem_get_info(device_index)
+        total = int(raw_total)
+        return total, min(max(int(raw_free), 0), total)
+
+    def _nvml_device_memory(self, device_index: int) -> Optional[NvmlDeviceMemory]:
+        if not self._nvml_opened:
+            self._nvml_opened = True
+            self._nvml_memory = _open_nvml_device_memory(device_index)
+        return self._nvml_memory
 
     def capabilities(self) -> DeviceMemoryCapabilities:
         return DeviceMemoryCapabilities(
@@ -412,6 +554,16 @@ class ROCmDeviceCollector(CudaDeviceCollector):
     def is_available(self) -> bool:
         return _is_rocm_runtime()
 
+    def _nvml_device_memory(self, device_index: int) -> Optional[NvmlDeviceMemory]:
+        # NVML knows only NVIDIA devices; HIP reads an AMD device's memory.
+        return None
+
+    def _no_context_error(self, device_index: int) -> str:
+        return (
+            f"cuda:{device_index} has no HIP context in this process yet, "
+            "and reading its memory would create one"
+        )
+
     def capabilities(self) -> DeviceMemoryCapabilities:
         return DeviceMemoryCapabilities(
             **{
@@ -433,6 +585,14 @@ class MPSDeviceCollector(DeviceMemoryCollector):
         if resolved.type != "mps":
             raise ValueError("MPS collector requires an MPS device")
         self.device = resolved
+        self._physical_total_checked = False
+        self._physical_total: Optional[int] = None
+
+    def _physical_unified_memory_bytes(self) -> Optional[int]:
+        if not self._physical_total_checked:
+            self._physical_total_checked = True
+            self._physical_total = _detect_physical_unified_memory_bytes()
+        return self._physical_total
 
     def name(self) -> str:
         return "mps"
@@ -445,6 +605,63 @@ class MPSDeviceCollector(DeviceMemoryCollector):
         if result.sample is None:
             raise RuntimeError(result.core_error or "MPS sample collection failed")
         return result.sample
+
+    @staticmethod
+    def _read_recommended_max_memory(
+        torch_mps: Any,
+    ) -> tuple[bool, int, Optional[str]]:
+        recommendation = getattr(torch_mps, "recommended_max_memory", None)
+        if recommendation is None:
+            return False, 0, None
+        try:
+            return True, int(recommendation()), None
+        except Exception as exc:
+            return True, 0, str(exc)
+
+    def _resolve_capacity(
+        self, torch_mps: Any, used: int
+    ) -> tuple[Optional[int], Optional[int], tuple[str, ...], dict[str, str]]:
+        capacity_fields = ("device_total_bytes", "device_free_bytes")
+        physical_total = self._physical_unified_memory_bytes()
+        has_recommendation, recommended_total, rec_error = (
+            self._read_recommended_max_memory(torch_mps)
+        )
+        # The MPS recommendation is a soft working-set limit and usage can exceed it.
+        total: Optional[int] = None
+        error_message: Optional[str] = None
+        if physical_total is not None:
+            total = max(physical_total, recommended_total)
+            if total < used:
+                total = None
+                error_message = (
+                    "detected MPS device capacity is less than current driver "
+                    "memory usage"
+                )
+        elif has_recommendation:
+            if rec_error is not None:
+                error_message = rec_error
+            elif recommended_total >= used and recommended_total > 0:
+                total = recommended_total
+            elif recommended_total > 0:
+                error_message = (
+                    "torch.mps.recommended_max_memory() is below current driver "
+                    "memory usage and physical memory is unavailable"
+                )
+            else:
+                error_message = (
+                    "torch.mps.recommended_max_memory() returned no usable capacity"
+                )
+
+        if total is not None:
+            return total, max(total - used, 0), (), {}
+        if error_message is not None:
+            return (
+                None,
+                None,
+                capacity_fields,
+                dict.fromkeys(capacity_fields, error_message),
+            )
+        return None, None, (), {}
 
     def sample_with_diagnostics(self) -> DeviceMemorySampleResult:
         import torch.mps as torch_mps
@@ -460,24 +677,7 @@ class MPSDeviceCollector(DeviceMemoryCollector):
             )
 
         used = max(allocated, reserved)
-
-        total: Optional[int] = None
-        partial_fields: list[str] = []
-        errors: dict[str, str] = {}
-        if hasattr(torch_mps, "recommended_max_memory"):
-            try:
-                # MPS does not expose a strict physical-total API here; this is the
-                # best runtime approximation currently available from torch.
-                raw_total = int(torch_mps.recommended_max_memory())
-                total = raw_total if raw_total > 0 else None
-                if total is None:
-                    partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-            except Exception as exc:
-                message = str(exc)
-                partial_fields.extend(["device_total_bytes", "device_free_bytes"])
-                errors["device_total_bytes"] = message
-                errors["device_free_bytes"] = message
-        free = max(total - used, 0) if total is not None else None
+        total, free, partial_fields, errors = self._resolve_capacity(torch_mps, used)
 
         return DeviceMemorySampleResult(
             sample=DeviceMemorySample(
@@ -490,14 +690,16 @@ class MPSDeviceCollector(DeviceMemoryCollector):
                 inactive_bytes=None,
                 device_id=0,
             ),
-            partial_fields=tuple(dict.fromkeys(partial_fields)),
+            partial_fields=partial_fields,
             errors=errors,
         )
 
     def capabilities(self) -> DeviceMemoryCapabilities:
         import torch.mps as torch_mps
 
-        supports_total = hasattr(torch_mps, "recommended_max_memory")
+        supports_total = self._physical_unified_memory_bytes() is not None or hasattr(
+            torch_mps, "recommended_max_memory"
+        )
         return DeviceMemoryCapabilities(
             backend=self.name(),
             telemetry_collector=self.telemetry_collector,

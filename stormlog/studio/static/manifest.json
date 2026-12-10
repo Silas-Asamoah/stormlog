@@ -4,6 +4,75 @@
   "files": {
     "index.html": {
       "content_type": "text/html; charset=utf-8"
+    },
+    "api.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "auth.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "charts.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "filters.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "format.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "hooks.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "inspector.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "logo.png": {
+      "content_type": "image/png"
+    },
+    "main.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "preview-data.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "router.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "shell.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "styles.css": {
+      "content_type": "text/css; charset=utf-8"
+    },
+    "ui.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-compare.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-export.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-preview.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-requests.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-sources.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "view-workspace.js": {
+      "content_type": "text/javascript; charset=utf-8"
+    },
+    "vendor/LICENSE-htm.txt": {
+      "content_type": "text/plain; charset=utf-8"
+    },
+    "vendor/LICENSE-preact.txt": {
+      "content_type": "text/plain; charset=utf-8"
+    },
+    "vendor/preact-htm.js": {
+      "content_type": "text/javascript; charset=utf-8"
     }
   }
 }

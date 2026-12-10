@@ -1263,6 +1263,14 @@ class TokenStore(Protocol):
         """A session token for a live bootstrap; UnauthorizedError otherwise."""
         ...
 
+    def issue_code(self, *, ttl_s: float = 600.0) -> str:
+        """A single-use sign-in code a person types, ``XXXX-XXXX``."""
+        ...
+
+    def exchange_code(self, code: str) -> str:
+        """A session token for a live code; UnauthorizedError otherwise."""
+        ...
+
     def check(self, token: str, kind: Literal["session", "admin"]) -> bool:
         """Whether ``token`` is a live token of that kind (constant time)."""
         ...

@@ -199,6 +199,28 @@ jobs:
                   python3 -m pytest tests/test_infer_mlx_text.py tests/test_infer_http_transport.py tests/test_infer_audio.py tests/test_infer_omlx_stats.py tests/test_infer_mlx_server.py tests/test_infer_mlx_qualification_helpers.py tests/test_infer_mlx_evidence.py tests/test_infer_mlx_report.py tests/test_infer_cli_portability.py -q
                   python3 -m examples.scenarios.mlx_memory_scenario --output /tmp/mlx-contract-qualification
 
+    studio-browser:
+        if: github.event_name != 'schedule'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+              with:
+                  python-version: "3.12"
+            - name: Install Studio and Playwright
+              run: |
+                  python3 -m pip install --upgrade pip
+                  pip install -e . pytest jsonschema packaging "playwright==1.65.3"
+                  python3 -m playwright install --with-deps chromium
+            - name: Drive Studio in a real browser
+              env:
+                  STORMLOG_REQUIRE_BROWSER: "1"
+              run: python3 -m pytest tests/studio/test_browser_e2e.py tests/studio/test_web_frontend.py -v -ra
+
     tui-pr-gate:
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
         runs-on: ubuntu-latest

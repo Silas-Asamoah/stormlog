@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -37,6 +38,7 @@ from stormlog.studio.contracts import (
     UsageError,
 )
 from stormlog.studio.security import (
+    CODE_MAX_FAILURES,
     BodyTooLarge,
     HeadTooLarge,
     MalformedRequest,
@@ -384,6 +386,48 @@ def test_bootstrap_is_single_use_and_expires() -> None:
     assert not tokens.bootstrap_pending(late)
     with pytest.raises(UnauthorizedError):
         tokens.exchange(late)
+
+
+def test_a_code_is_single_use_expires_and_forgives_typing() -> None:
+    clock = Clock()
+    tokens = SessionTokens(clock=clock)
+    code = tokens.issue_code()
+    assert re.fullmatch(r"[0-9A-Z]{4}-[0-9A-Z]{4}", code)
+    # Lowercase, no dash, and O/I/L for 0/1 all name the same code.
+    typed = code.replace("-", " ").lower().replace("0", "o").replace("1", "l")
+    assert tokens.check(tokens.exchange_code(typed), "session")
+    with pytest.raises(UnauthorizedError) as reused:
+        tokens.exchange_code(code)
+    assert (reused.value.code, reused.value.details["attempts_left"]) == (
+        "code_invalid",
+        CODE_MAX_FAILURES - 1,
+    )
+    late = tokens.issue_code(ttl_s=600.0)
+    clock.now += 600.0
+    with pytest.raises(UnauthorizedError):
+        tokens.exchange_code(late)
+
+
+def test_wrong_codes_void_every_live_code() -> None:
+    tokens = SessionTokens()
+    live = tokens.issue_code()
+    for left in range(CODE_MAX_FAILURES - 1, 0, -1):
+        with pytest.raises(UnauthorizedError) as wrong:
+            tokens.exchange_code("ZZZZ-ZZZZ" if live != "ZZZZ-ZZZZ" else "YYYY-YYYY")
+        assert wrong.value.details["attempts_left"] == left
+    with pytest.raises(UnauthorizedError) as locked:
+        tokens.exchange_code("not a code")
+    assert locked.value.code == "code_locked"
+    with pytest.raises(UnauthorizedError):
+        tokens.exchange_code(live)
+    # A new code (stormlog studio url) starts a fresh count.
+    assert tokens.check(tokens.exchange_code(tokens.issue_code()), "session")
+
+
+def test_codes_are_kept_only_as_digests() -> None:
+    tokens = SessionTokens()
+    code = tokens.issue_code()
+    assert code.replace("-", "") not in repr(vars(tokens))
 
 
 def test_tokens_are_43_url_safe_characters_and_distinct() -> None:

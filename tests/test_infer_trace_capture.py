@@ -1828,3 +1828,81 @@ def test_cupti_tracing_usage_errors(
         )
     assert code == int(ExitCode.USAGE)
     assert message in stderr.getvalue()
+
+
+def test_metrics_and_profiler_control_ignore_ambient_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stormlog.infer.vllm_scraper import fetch_metrics
+
+    proxy_hits: list[tuple[str, str | None]] = []
+    target_hits: list[tuple[str, str | None]] = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            proxy_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            proxy_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            body = (
+                b"# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 1\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    proxy_thread.start()
+    target_thread.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        target_root = f"http://127.0.0.1:{target.server_address[1]}"
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        control = HttpProfilerControl(target_root, api_key="secret-token", timeout=5.0)
+        control_result = control.post("/start_profile")
+        metrics_result = fetch_metrics(
+            f"{target_root}/metrics",
+            timeout_seconds=5.0,
+            api_key="secret-token",
+        )
+
+        assert control_result.status == 200
+        assert metrics_result.http_status == 200
+        assert metrics_result.error is None
+        assert proxy_hits == []
+        assert target_hits == [
+            ("/start_profile", "Bearer secret-token"),
+            ("/metrics", "Bearer secret-token"),
+        ]
+    finally:
+        proxy.shutdown()
+        target.shutdown()
+        proxy.server_close()
+        target.server_close()

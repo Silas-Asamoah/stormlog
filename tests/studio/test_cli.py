@@ -29,7 +29,7 @@ from stormlog.studio.security import SessionTokens
 from tests.studio.test_httpd import call, stub_compose
 from tests.studio.test_security import REPO_ROOT, validate
 
-URL = re.compile(r"Open (http://\S+)")
+URL = re.compile(r"Direct (http://\S+)")
 
 
 @pytest.fixture
@@ -135,6 +135,14 @@ def bootstrap_of(url: str) -> str:
 
 
 def exchange(port: int, bootstrap: str) -> int:
+    return _session(port, {"bootstrap": bootstrap})
+
+
+def exchange_code(port: int, code: str) -> int:
+    return _session(port, {"code": code})
+
+
+def _session(port: int, body: dict[str, str]) -> int:
     reply = call(
         port,
         "POST",
@@ -143,7 +151,7 @@ def exchange(port: int, bootstrap: str) -> int:
             "Origin": f"http://127.0.0.1:{port}",
             "Content-Type": "application/json",
         },
-        body=json.dumps({"bootstrap": bootstrap}).encode(),
+        body=json.dumps(body).encode(),
     )
     return reply.status
 
@@ -343,6 +351,9 @@ def test_studio_url_mints_a_fresh_bootstrap(
     assert fresh.endswith("&route=%2Fcases%3Fartifact%3Druns%252Fa.jsonl")
     assert bootstrap_of(fresh) != bootstrap_of(running.url())
     assert exchange(port, bootstrap_of(fresh)) == 200
+    printed = re.search(r"Code ([0-9A-Z]{4}-[0-9A-Z]{4}) for http://127\.0\.0\.1:", err)
+    assert printed, err
+    assert exchange_code(port, printed.group(1).lower()) == 200
     code, _, err = run_main(["url", "--port", str(port + 1)])
     assert code == 2
     running.finish()

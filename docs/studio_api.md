@@ -55,7 +55,7 @@ Every error is a `stormlog.studio.error` document (`studio_error_v1`):
 | HTTP | Codes |
 | --- | --- |
 | 400 | `bad_parameter`, `unknown_parameter`, `limit_exceeded`, `malformed_request` |
-| 401 | `unauthorized`, `bootstrap_invalid`, `ticket_invalid` |
+| 401 | `unauthorized`, `bootstrap_invalid`, `code_invalid`, `code_locked`, `ticket_invalid` |
 | 403 | `host_not_allowed`, `origin_not_allowed`, `fetch_site_not_allowed`, `path_not_allowed` |
 | 404 | `artifact_not_found`, `request_not_found`, `line_out_of_range`, `route_not_found` |
 | 405 | `method_not_allowed` |
@@ -147,9 +147,13 @@ Every route has a 30 s deadline except `line` and `export`, which have
 ### Sign-in and tickets
 
 **`POST /api/v1/session`** (public). Body `{"bootstrap": "<token>"}`, the
-one-time token from the launch URL's fragment. Answers `session` with
+one-time token from the launch URL's fragment, or `{"code": "K7QM-4XD2"}`,
+the sign-in code printed beside it (case, separators and the look-alikes
+O, I and L are forgiven). Exactly one of the two. Answers `session` with
 `session_token` and `instance_id`. Errors: `401 bootstrap_invalid` (spent,
-expired or unknown), `400 bad_parameter`, `415`.
+expired or unknown), `401 code_invalid` (wrong, spent or expired, with
+`details.attempts_left`), `401 code_locked` (the fifth wrong code in a row
+voided every live code), `400 bad_parameter`, `415`.
 
 ```bash
 curl -s -X POST -H 'Origin: http://127.0.0.1:8790' -H 'Content-Type: application/json' \
@@ -173,8 +177,8 @@ curl -s -X POST -H "Authorization: Bearer $T" -H 'Origin: http://127.0.0.1:8790'
 ```
 
 **`POST /api/v1/admin/bootstrap`** (admin). Body `{"route": "/requests?..."}`
-or `{}`. Answers `bootstrap` with a fresh sign-in `url`. `stormlog studio
-url` calls it; a browser cannot (any `Origin` or `Sec-Fetch-*` is 403).
+or `{}`. Answers `bootstrap` with a fresh sign-in `url` and a fresh
+sign-in `code`. `stormlog studio url` calls it; a browser cannot (any `Origin` or `Sec-Fetch-*` is 403).
 
 ### Server and workspace
 

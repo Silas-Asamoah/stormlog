@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ..scrub import scrub_text
 from ..session import SessionSummary
 from .attribution import log_attribution_outputs
 from .core import (
@@ -24,6 +25,14 @@ from .dashboard import tracking_dashboard_html
 
 _ALERT_EVENT_TYPES = frozenset({"warning", "critical", "error", "peak"})
 _TIMELINE_MAX_POINTS = 250
+_MAX_FREE_TEXT_BYTES = 512
+
+
+def scrub_tracking_text(value: Any, *, max_bytes: int = _MAX_FREE_TEXT_BYTES) -> Any:
+    """Scrub credentials from free-form context and collector error text."""
+    if value is None:
+        return None
+    return scrub_text(str(value), max_bytes=max_bytes)
 
 
 def export_tracking_run_to_wandb(
@@ -152,7 +161,11 @@ def tracking_summary_fields(
     ):
         value = stats.get(source_key)
         if value is not None:
-            fields[target_key] = value
+            fields[target_key] = (
+                scrub_tracking_text(value)
+                if source_key == "collector_last_error"
+                else value
+            )
 
     output_file = coerce_existing_file(output_path)
     if output_file is not None:
@@ -170,7 +183,7 @@ def log_alerts_table(wandb: Any, run: Any, events: Sequence[Any]) -> None:
             [
                 event_timestamp_seconds(event),
                 event_type,
-                event_value(event, "context"),
+                scrub_tracking_text(event_value(event, "context")),
                 event_int_value(event, "memory_allocated", "allocator_allocated_bytes"),
                 event_int_value(event, "memory_reserved", "allocator_reserved_bytes"),
                 event_int_value(event, "memory_change", "allocator_change_bytes"),
@@ -352,7 +365,7 @@ def tracking_timeline_rows(events: Sequence[Any]) -> list[dict[str, Any]]:
                 "change_bytes": change,
                 "device_used_bytes": device_used,
                 "utilization_percent": utilization_percent,
-                "context": event_value(event, "context"),
+                "context": scrub_tracking_text(event_value(event, "context")),
                 "rank": event_value(event, "rank"),
             }
         )

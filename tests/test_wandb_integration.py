@@ -52,6 +52,19 @@ class _FakeHtml:
         self.html = html
 
 
+def _write_attribution_pickle_canary(path: str) -> dict[str, list[Any]]:
+    Path(path).write_text("pickle payload executed", encoding="utf-8")
+    return {"segments": [], "device_traces": []}
+
+
+class _AttributionPickleCanary:
+    def __init__(self, path: Path) -> None:
+        self.path = str(path)
+
+    def __reduce__(self) -> tuple[Any, tuple[str]]:
+        return _write_attribution_pickle_canary, (self.path,)
+
+
 class _FakePlotModule:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -573,14 +586,15 @@ def test_attribution_inline_logging_respects_log_artifacts_flag(
     assert any("stormlog_tensor_attribution" in payload for payload in run.logged)
 
 
-def test_attribution_preview_falls_back_when_snapshot_pickle_is_corrupt(
+def test_attribution_preview_does_not_deserialize_snapshot_pickle(
     tmp_path: Path,
 ) -> None:
     attribution_dir = tmp_path / "attribution"
     attribution_dir.mkdir()
-    (attribution_dir / native_debug.SNAPSHOT_PICKLE_FILENAME).write_bytes(
-        b"not a pickle"
-    )
+    canary_path = tmp_path / "pickle-canary"
+    snapshot_path = attribution_dir / native_debug.SNAPSHOT_PICKLE_FILENAME
+    with snapshot_path.open("wb") as handle:
+        pickle.dump(_AttributionPickleCanary(canary_path), handle)
     (attribution_dir / native_debug.TENSOR_ATTRIBUTION_FILENAME).write_text(
         json.dumps(
             {
@@ -606,7 +620,8 @@ def test_attribution_preview_falls_back_when_snapshot_pickle_is_corrupt(
 
     html = build_attribution_preview_html(attribution_dir)
 
-    assert "Snapshot data was unavailable" in html
+    assert not canary_path.exists()
+    assert "Allocator snapshot data is excluded" in html
     assert "model.layer.weight" in html
 
 
@@ -727,3 +742,48 @@ def test_export_uses_active_wandb_run_without_creating_another(
     assert fake_wandb.init_calls == []
     assert active_run.finished is False
     assert active_run.summary["stormlog_peak_memory_bytes"] == 128
+
+
+def test_wandb_tracking_export_scrubs_context_and_collector_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_wandb = _FakeWandbModule()
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    bearer = "supersecretbearertoken999"
+    hf_token = "hf_ABCDEFGHIJKLMNOPQRSTUVWX"
+    err_secret = "dbpass1234567890"
+
+    export_tracking_run_to_wandb(
+        wandb_config_from_namespace(Namespace(wandb=True)),
+        command_name="stormlog-track",
+        session_summary=create_session_summary(source="stormlog.tracker"),
+        stats={
+            "peak_memory": 128,
+            "collector_last_error": f"https://admin:{err_secret}@db.internal/status failed",
+        },
+        events=[
+            {
+                "timestamp": 1.0,
+                "event_type": "warning",
+                "context": f"Authorization: Bearer {bearer} token={hf_token}",
+                "memory_allocated": 128,
+            }
+        ],
+    )
+
+    run = fake_wandb.created_runs[0]
+    summary_err = str(run.summary["stormlog_collector_last_error"])
+    assert err_secret not in summary_err
+    assert "<redacted>" in summary_err
+
+    serialized = repr(run.logged)
+    for payload in run.logged:
+        for value in payload.values():
+            if isinstance(value, _FakeHtml):
+                serialized += value.html
+            elif isinstance(value, _FakeTable):
+                serialized += repr(value.data)
+    assert bearer not in serialized
+    assert hf_token not in serialized
+    assert "<redacted>" in serialized

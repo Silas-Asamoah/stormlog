@@ -42,3 +42,52 @@ def test_planted_secrets_and_token_shapes_are_found_by_file_and_line(
     }
     # A hit never repeats the value it found.
     assert SECRET not in str(report)
+
+
+def test_multiline_and_transformed_credentials_block_publication(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import gzip
+    import urllib.parse
+
+    multiline_secret = "lineOneSecret\nlineTwoSecret"
+    (tmp_path / "multiline.txt").write_text(f"prefix\n{multiline_secret}\nsuffix\n")
+    (tmp_path / "pem.txt").write_text(
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----\n"
+    )
+    (tmp_path / "json-escaped.jsonl").write_text(
+        '{"key": "\\u0068f_abcdefghijklmnopqrstuvwxyz"}\n'
+        '{"pem": "-----BEGIN RSA PRIVATE KEY-----\\nabcdef\\n-----END RSA PRIVATE KEY-----"}\n'
+    )
+    (tmp_path / "urlencoded.log").write_text(
+        "q=" + urllib.parse.quote(f"Bearer {SECRET}", safe="") + "\n"
+    )
+    (tmp_path / "b64.log").write_text(
+        base64.b64encode(SECRET.encode()).decode("ascii") + "\n"
+    )
+    (tmp_path / "hex.log").write_text(SECRET.encode().hex() + "\n")
+    with gzip.open(tmp_path / "trace.json.gz", "wt", encoding="utf-8") as handle:
+        handle.write(f'{{"note": "{SECRET}"}}\n')
+
+    report = sanitize_bundle(tmp_path, [SECRET, multiline_secret])
+    assert report["publishable"] is False
+    by_file = {hit["file"] for hit in report["hits"]}
+    assert by_file == {
+        "multiline.txt",
+        "pem.txt",
+        "json-escaped.jsonl",
+        "urlencoded.log",
+        "b64.log",
+        "hex.log",
+        "trace.json.gz",
+    }
+    assert SECRET not in str(report)
+    assert "lineOneSecret" not in str(report)
+
+
+def test_corrupt_gzip_file_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "broken.gz").write_bytes(b"\x1f\x8bnot-valid-gzip")
+    report = sanitize_bundle(tmp_path, [SECRET])
+    assert report["publishable"] is False
+    assert any(hit["kind"].startswith("unscannable_gzip") for hit in report["hits"])
