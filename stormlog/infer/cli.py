@@ -599,10 +599,10 @@ def _add_describe_server_parser(subparsers: Any) -> None:
     )
     parser.add_argument(
         "--python",
-        default="auto",
+        default="none",
         help=(
-            "Interpreter to ask for Python and package versions: auto (the "
-            "server's own, from its command line), a path, or none"
+            "Interpreter to ask for Python and package versions: none (the "
+            "default), a trusted path, or auto for a same-user server"
         ),
     )
     parser.add_argument(

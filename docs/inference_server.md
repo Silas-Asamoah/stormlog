@@ -26,7 +26,7 @@ stormlog infer describe-server --pid "$(pgrep -f 'vllm serve' | head -1)" \
 | `--run-id ID` | The run the description belongs to, as passed to `infer profile`. `attach-manifest` refuses a description of another run. |
 | `--output FILE` | Where to write the description. |
 | `--server-log FILE` | The server's log, for the choices it made at start-up. |
-| `--python auto\|PATH\|none` | The interpreter asked for the Python and package versions (torch, triton, flashinfer, transformers, vllm). `auto` (the default) is the interpreter on the server's command line: a bare `python` is found on the server's own `PATH`, and a relative path from its working directory; one that cannot be found is not run. `auto` runs that interpreter as the describing user, so describing as root a server you do not trust, pass `--python none` or a path you chose. |
+| `--python none\|PATH\|auto` | The interpreter asked for the Python and package versions (torch, triton, flashinfer, transformers, vllm). The default, `none`, does not run a Python probe. A path explicitly selects an interpreter the operator trusts. `auto` is an opt-in for a server owned by the describing user: it uses the interpreter on the server's command line, resolving a bare `python` on the server's own `PATH` and a relative path from its working directory. It refuses the probe unless all of the server process's user IDs can be verified as the describing user's. |
 | `--hash-weights` | Hash every file of a local model directory. |
 | `--verify-model-files` | Hash every hub-cache blob to check it against its name. |
 | `--digest-cache FILE` | Where `--hash-weights` keeps digests between runs. A cache kept inside the model directory is not one of its files. |
@@ -52,9 +52,10 @@ A description whose `sha256` does not match its content is refused when it
 is read back.
 
 `describe-server` exits `0` when the description is written, and `2` when
-the PID is not a process this host can read (it needs Linux `/proc`) or NVML
-is missing without `--no-gpu`. A `--server-log` that cannot be read exits
-`5`.
+the PID is not a process this host can read (it needs Linux `/proc`), an
+explicit `--python auto` cannot verify the process is owned by the describing
+user, or NVML is missing without `--no-gpu`. A `--server-log` that cannot be
+read exits `5`.
 
 ## The run manifest
 

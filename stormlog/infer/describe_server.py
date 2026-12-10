@@ -72,7 +72,7 @@ class DescribeOptions:
     pid: int
     run_id: str | None = None
     server_log: Path | None = None
-    python: str | None = "auto"
+    python: str | None = "none"
     hash_weights: bool = False
     verify_model_files: bool = False
     digest_cache: Path | None = None
@@ -288,17 +288,20 @@ def _runtime(
 def _interpreter(
     python: str | None, root: ProcessInfo, environ: Mapping[str, str], proc: Path
 ) -> str | None:
-    """``auto`` is the interpreter on the server's command line, if it shows one.
+    """``auto`` is a same-user server interpreter, if its command line shows one.
 
     A bare name such as ``python`` (``python -m vllm...`` from an activated
     environment) is found on the server's own ``PATH``, and a relative path
-    from its working directory. One that cannot be found is not run: the
-    describer's own interpreter would report another environment.
+    from its working directory. Auto discovery refuses another user's process
+    because its command line, working directory and environment select the
+    executable. One that cannot be found is not run: the describer's own
+    interpreter would report another environment.
     """
     if python in (None, "none"):
         return None
     if python != "auto":
         return python
+    _require_same_uid(root, proc)
     first = root.cmdline[0] if root.cmdline else ""
     if not Path(first).name.startswith("python"):
         return None
@@ -309,6 +312,46 @@ def _interpreter(
         return str(cwd / first) if cwd is not None else None
     path = environ.get("PATH")
     return shutil.which(first, path=path) if path else None
+
+
+def _require_same_uid(root: ProcessInfo, proc: Path) -> None:
+    """Refuse target-selected code unless every target UID is the describer's."""
+    uids = _process_uids(root.pid, proc)
+    current = read_process(root.pid, proc)
+    if uids is None or current is None or current.start_ticks != root.start_ticks:
+        raise InferUsageError(
+            f"--python auto cannot verify the owner of PID {root.pid}; pass "
+            "--python none or an explicit trusted interpreter"
+        )
+    describer_uid = os.geteuid()
+    if any(uid != describer_uid for uid in uids):
+        raise InferUsageError(
+            f"--python auto refuses PID {root.pid}: its user IDs do not all "
+            f"match the describing user ({describer_uid}); pass --python none "
+            "or an explicit trusted interpreter"
+        )
+
+
+def _process_uids(pid: int, proc: Path) -> tuple[int, int, int, int] | None:
+    """Real, effective, saved-set and filesystem UIDs from ``/proc``."""
+    try:
+        lines = (proc / str(pid) / "status").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        name, separator, value = line.partition(":")
+        if separator and name == "Uid":
+            fields = value.split()
+            if len(fields) != 4:
+                return None
+            try:
+                real, effective, saved_set, filesystem = (
+                    int(field) for field in fields
+                )
+            except ValueError:
+                return None
+            return real, effective, saved_set, filesystem
+    return None
 
 
 def _nvidia_smi(
