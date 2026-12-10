@@ -52,6 +52,19 @@ class _FakeHtml:
         self.html = html
 
 
+def _write_attribution_pickle_canary(path: str) -> dict[str, list[Any]]:
+    Path(path).write_text("pickle payload executed", encoding="utf-8")
+    return {"segments": [], "device_traces": []}
+
+
+class _AttributionPickleCanary:
+    def __init__(self, path: Path) -> None:
+        self.path = str(path)
+
+    def __reduce__(self) -> tuple[Any, tuple[str]]:
+        return _write_attribution_pickle_canary, (self.path,)
+
+
 class _FakePlotModule:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -573,14 +586,15 @@ def test_attribution_inline_logging_respects_log_artifacts_flag(
     assert any("stormlog_tensor_attribution" in payload for payload in run.logged)
 
 
-def test_attribution_preview_falls_back_when_snapshot_pickle_is_corrupt(
+def test_attribution_preview_does_not_deserialize_snapshot_pickle(
     tmp_path: Path,
 ) -> None:
     attribution_dir = tmp_path / "attribution"
     attribution_dir.mkdir()
-    (attribution_dir / native_debug.SNAPSHOT_PICKLE_FILENAME).write_bytes(
-        b"not a pickle"
-    )
+    canary_path = tmp_path / "pickle-canary"
+    snapshot_path = attribution_dir / native_debug.SNAPSHOT_PICKLE_FILENAME
+    with snapshot_path.open("wb") as handle:
+        pickle.dump(_AttributionPickleCanary(canary_path), handle)
     (attribution_dir / native_debug.TENSOR_ATTRIBUTION_FILENAME).write_text(
         json.dumps(
             {
@@ -606,7 +620,8 @@ def test_attribution_preview_falls_back_when_snapshot_pickle_is_corrupt(
 
     html = build_attribution_preview_html(attribution_dir)
 
-    assert "Snapshot data was unavailable" in html
+    assert not canary_path.exists()
+    assert "Allocator snapshot data is excluded" in html
     assert "model.layer.weight" in html
 
 
