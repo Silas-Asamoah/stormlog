@@ -4,15 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
 <title>Stormlog Studio</title>
+<link rel="icon" type="image/png" href="/static/logo.png">
+<link rel="stylesheet" href="/static/styles.css">
+<script type="module" src="/static/main.js"></script>
 </head>
 <body>
-<main>
-<h1>Stormlog Studio</h1>
-<p>This is a placeholder page. The Studio server is running, and the
-frontend ships in a later release.</p>
-<p>The API lives under <code>/api/v1/</code>. Run
-<code>stormlog studio url</code> for a fresh sign-in link.</p>
-</main>
+<div id="app">
+<noscript>
+<p>Stormlog Studio needs JavaScript. The API lives under <code>/api/v1/</code>;
+run <code>stormlog studio url</code> for a fresh sign-in link.</p>
+</noscript>
+</div>
 </body>
 </html>

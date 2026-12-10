@@ -19,6 +19,7 @@ import html
 import importlib
 import json
 import os
+import re
 import signal
 import stat
 import sys
@@ -64,6 +65,7 @@ __all__ = [
 ]
 
 DEFAULT_PORT = 8790
+_CODE_SHAPE = re.compile(r"[0-9A-Z]{4}-[0-9A-Z]{4}")
 # The ports tried: 8790, then the next 9.
 PORT_FALLBACKS = 9
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
@@ -117,7 +119,7 @@ def main(
         return EXIT_USAGE
     try:
         if list(argv[:1]) == ["url"]:
-            return _url_main(list(argv[1:]), out)
+            return _url_main(list(argv[1:]), out, err)
         options = build_options(_parse(argv))
         return _serve(options, compose, stop, open_browser, out, err)
     except StudioUsageError as exc:
@@ -278,8 +280,13 @@ def _serve(
         files.append(_write_state(state, server, ctx, options))
         bootstrap = ctx.tokens.issue_bootstrap(ttl_s=BOOTSTRAP_TTL_S)
         url = launch_url(server.base_url, bootstrap, _open_route(options.open_path))
+        code = ctx.tokens.issue_code(ttl_s=BOOTSTRAP_TTL_S)
         print(f"Stormlog Studio is serving {options.root}", file=out)
-        print(f"Open {url}", file=out, flush=True)
+        print(f"Open {server.base_url}", file=out)
+        print(
+            f"Code {code} (type it at that address; single use, 10 minutes)", file=out
+        )
+        print(f"Direct {url}", file=out, flush=True)
         launch = _launch(state, ctx, url, options, opener or webbrowser.open)
         if launch is not None:
             files.append(launch)
@@ -471,7 +478,7 @@ def _remove(path: Path) -> None:
 # --- stormlog studio url -----------------------------------------------------
 
 
-def _url_main(argv: list[str], out: TextIO) -> int:
+def _url_main(argv: list[str], out: TextIO, err: TextIO) -> int:
     parser = _ArgumentParser(
         prog="stormlog studio url",
         description="Print a fresh sign-in URL for a running Studio.",
@@ -480,8 +487,14 @@ def _url_main(argv: list[str], out: TextIO) -> int:
     parser.add_argument("--port", type=_port, default=None)
     args = parser.parse_args(argv)
     record = _running_instance(state_directory(), args.port)
-    url = _request_bootstrap(record, args.route)
+    url, code = _request_bootstrap(record, args.route)
     print(url, file=out)
+    # stdout stays the bare URL for scripts; the code is for a person.
+    if code:
+        print(
+            f"Code {code} for {record.get('base_url')} (single use, 10 minutes)",
+            file=err,
+        )
     return EXIT_OK
 
 
@@ -527,8 +540,10 @@ def _alive(pid: Any) -> bool:
     return True
 
 
-def _request_bootstrap(record: dict[str, Any], route: str | None) -> str:
-    """A fresh sign-in URL from the instance ``record`` names.
+def _request_bootstrap(
+    record: dict[str, Any], route: str | None
+) -> tuple[str, str | None]:
+    """A fresh sign-in URL and code from the instance ``record`` names.
 
     A live PID is not proof the instance still runs (the PID may be
     reused), so before the admin token is sent, ``GET /api/v1/health``
@@ -555,13 +570,18 @@ def _request_bootstrap(record: dict[str, Any], route: str | None) -> str:
         },
         method="POST",
     )
-    url = _field(_fetch_json(opener, request, base), "url")
+    document = _fetch_json(opener, request, base)
+    url = _field(document, "url")
+    code = _field(document, "code")
     if not isinstance(url, str) or not url.startswith(base + "/#/"):
         raise StudioUsageError(
             f"the server at {base} answered with a URL that is not its own; "
             "not printing it"
         )
-    return url
+    # Only a code of the expected shape is printed, never server-chosen text.
+    if not (isinstance(code, str) and _CODE_SHAPE.fullmatch(code)):
+        code = None
+    return url, code
 
 
 def _fetch_json(

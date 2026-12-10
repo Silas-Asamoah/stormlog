@@ -7,7 +7,8 @@ raises a :class:`~stormlog.studio.contracts.StudioError`, which httpd
 renders as a ``stormlog.studio.error`` document.
 
 Credentials: a bootstrap token from the launcher, traded once for a
-session token; an admin token for ``stormlog studio url``; and single-use
+session token; a short sign-in code printed beside it, for typing into the
+plain address instead; an admin token for ``stormlog studio url``; and single-use
 tickets for the two routes a browser reaches by navigation. Every token is
 32 random bytes, base64url, and is kept only as its SHA-256 digest, so a
 lookup compares digests, never the secret, and the final comparison is
@@ -50,6 +51,7 @@ __all__ = [
     "LOOPBACK_NAMES",
     "SESSION_IDLE_S",
     "BOOTSTRAP_TTL_S",
+    "CODE_MAX_FAILURES",
     "TICKET_TTL_S",
     "TICKET_PARAM",
     "JSON_TYPE",
@@ -81,6 +83,11 @@ TICKET_PARAM = "ticket"
 JSON_TYPE = "application/json; charset=utf-8"
 
 _TOKEN_BYTES = 32
+# Sign-in codes: 8 Crockford base32 characters (40 bits), typed by a person.
+# Five wrong tries void every live code, so guessing gets 5 in 2^40.
+_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_CODE_LENGTH = 8
+CODE_MAX_FAILURES = 5
 _PORT = re.compile(r"[0-9]{1,5}")
 _DRIVE = re.compile(r"[A-Za-z]:")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -377,9 +384,19 @@ def _no_query(handler: Handler) -> Handler:
 
 def _session_handler(ctx: StudioContext) -> Handler:
     def handle(request: HttpRequest) -> HttpResponse:
-        body = json_body(request, ("bootstrap",))
-        bootstrap = _string(body, "bootstrap", required=True) or ""
-        token = ctx.tokens.exchange(bootstrap)
+        body = json_body(request, ("bootstrap", "code"))
+        bootstrap = _string(body, "bootstrap", required=False)
+        code = _string(body, "code", required=False)
+        if (bootstrap is None) == (code is None):
+            raise UsageError(
+                "bad_parameter",
+                "bootstrap or code: exactly one is required",
+                field="bootstrap" if bootstrap is None else "code",
+            )
+        if code is not None:
+            token = ctx.tokens.exchange_code(code)
+        else:
+            token = ctx.tokens.exchange(bootstrap or "")
         return _document(
             "session", {"session_token": token, "instance_id": ctx.instance_id}
         )
@@ -444,7 +461,11 @@ def _bootstrap_handler(ctx: StudioContext) -> Handler:
                 field="route",
             )
         token = ctx.tokens.issue_bootstrap(ttl_s=BOOTSTRAP_TTL_S)
-        return _document("bootstrap", {"url": launch_url(_base(request), token, route)})
+        code = ctx.tokens.issue_code(ttl_s=BOOTSTRAP_TTL_S)
+        return _document(
+            "bootstrap",
+            {"url": launch_url(_base(request), token, route), "code": code},
+        )
 
     return handle
 
@@ -628,7 +649,9 @@ class SessionTokens:
     session token also dies after ``idle_s`` (12 hours) without a check. A
     bootstrap is single-use and lives ``ttl_s`` (10 minutes); a ticket is
     single-use, lives 30 s, and is bound to one route and canonical query.
-    Tokens are stored as SHA-256 digests.
+    A sign-in code is single-use and lives ``ttl_s`` like a bootstrap;
+    ``CODE_MAX_FAILURES`` wrong codes in a row void every live code.
+    Tokens and codes are stored as SHA-256 digests.
     """
 
     def __init__(
@@ -642,6 +665,8 @@ class SessionTokens:
         self._lock = threading.Lock()
         self._admin: str | None = None
         self._bootstraps: dict[str, float] = {}
+        self._codes: dict[str, float] = {}
+        self._code_failures = 0
         self._sessions: dict[str, float] = {}
         self._tickets: dict[str, _Ticket] = {}
 
@@ -679,6 +704,47 @@ class SessionTokens:
                     "this launch link was used or expired; "
                     "run `stormlog studio url` for a new one",
                 )
+            _drop_idle(self._sessions, now - self.idle_s)
+            token = _new_token()
+            self._sessions[_digest(token)] = now
+            return token
+
+    def issue_code(self, *, ttl_s: float = BOOTSTRAP_TTL_S) -> str:
+        """A single-use sign-in code, shown as ``XXXX-XXXX``."""
+        code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+        with self._lock:
+            now = self._clock()
+            _drop_expired(self._codes, now)
+            self._codes[_digest(code)] = now + ttl_s
+            self._code_failures = 0
+        half = _CODE_LENGTH // 2
+        return f"{code[:half]}-{code[half:]}"
+
+    def exchange_code(self, code: str) -> str:
+        """A session token for a live code, which is spent.
+
+        A wrong code counts toward ``CODE_MAX_FAILURES``; the last one voids
+        every live code, so a guesser cannot keep trying.
+        """
+        with self._lock:
+            now = self._clock()
+            expires = self._codes.pop(_digest(normalize_code(code)), None)
+            if expires is None or now >= expires:
+                self._code_failures += 1
+                left = CODE_MAX_FAILURES - self._code_failures
+                if left <= 0:
+                    self._codes.clear()
+                    raise UnauthorizedError(
+                        "code_locked",
+                        "too many wrong codes; run `stormlog studio url` for a new one",
+                    )
+                raise UnauthorizedError(
+                    "code_invalid",
+                    "this code is wrong, used or expired",
+                    field="code",
+                    details={"attempts_left": left},
+                )
+            self._code_failures = 0
             _drop_idle(self._sessions, now - self.idle_s)
             token = _new_token()
             self._sessions[_digest(token)] = now
@@ -727,6 +793,12 @@ class SessionTokens:
                 return False
         # Route and query are not secrets; the ticket was found by digest.
         return held.route == route and held.query == query
+
+
+def normalize_code(code: str) -> str:
+    """Uppercase, separators dropped, and the look-alikes O, I and L read as 0, 1, 1."""
+    kept = "".join(ch for ch in code.upper() if ch.isalnum())
+    return kept.translate(str.maketrans("OIL", "011"))
 
 
 def _new_token() -> str:
