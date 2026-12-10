@@ -420,26 +420,16 @@ def _parse_kineto_object(stream: _JsonTokenStream) -> tuple[KinetoTrace, int]:
 
     if stream.peek() != "}":
         while True:
-            key = stream.decode_value()
-            if not isinstance(key, str):
-                raise ValueError("malformed Kineto trace object key")
-            stream.consume(":")
+            key = _read_object_key(stream)
             if key == "traceEvents":
                 trace.base_ns = int(header.get("baseTimeNanoseconds") or 0)
                 events_base_ns = trace.base_ns
                 complete_events += _parse_trace_events(stream, trace)
                 saw_events = True
             else:
-                value = stream.decode_value()
-                if key in _HEADER_KEYS:
-                    header[key] = value
-            nxt = stream.peek()
-            if nxt == ",":
-                stream.consume(",")
-                continue
-            if nxt == "}":
+                _consume_header_value(stream, key, header)
+            if not _more_items(stream, "}"):
                 break
-            raise ValueError("truncated or corrupt trace file: expected ',' or '}'")
     stream.consume("}")
     if stream.peek():
         raise ValueError("truncated or corrupt trace file: trailing content")
@@ -447,6 +437,32 @@ def _parse_kineto_object(stream: _JsonTokenStream) -> tuple[KinetoTrace, int]:
         raise ValueError("not a Kineto trace: missing traceEvents")
     _apply_trace_header(trace, header, events_base_ns or 0)
     return trace, complete_events
+
+
+def _read_object_key(stream: _JsonTokenStream) -> str:
+    key = stream.decode_value()
+    if not isinstance(key, str):
+        raise ValueError("malformed Kineto trace object key")
+    stream.consume(":")
+    return key
+
+
+def _consume_header_value(
+    stream: _JsonTokenStream, key: str, header: dict[str, Any]
+) -> None:
+    value = stream.decode_value()
+    if key in _HEADER_KEYS:
+        header[key] = value
+
+
+def _more_items(stream: _JsonTokenStream, closing: str) -> bool:
+    nxt = stream.peek()
+    if nxt == ",":
+        stream.consume(",")
+        return True
+    if nxt == closing:
+        return False
+    raise ValueError(f"truncated or corrupt trace file: expected ',' or {closing!r}")
 
 
 def _parse_trace_events(stream: _JsonTokenStream, trace: KinetoTrace) -> int:

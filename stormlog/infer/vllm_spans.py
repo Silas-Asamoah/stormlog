@@ -1046,6 +1046,11 @@ class OtlpSpanReceiver:
             self._refuse_too_many(handler)
             return
         outcome = self._enqueue(spans, media, handler.client_address[0])
+        self._respond_enqueue_outcome(handler, outcome, media)
+
+    def _respond_enqueue_outcome(
+        self, handler: BaseHTTPRequestHandler, outcome: str, media: str
+    ) -> None:
         if outcome == "busy":
             _respond_busy(handler)
             return

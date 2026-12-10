@@ -174,6 +174,10 @@ def _scan_text_variants(
         for match in shape.finditer(text):
             record(_line_for(line_starts, match.start()), kind)
 
+    _scan_transformed_lines(text, secrets, record)
+
+
+def _scan_transformed_lines(text: str, secrets: list[str], record: Any) -> None:
     # Catch credentials transformed by JSON escaping (\n, \uXXXX) or URL encoding (%XX).
     for number, line in enumerate(text.splitlines(), start=1):
         decoded = _decode_transforms(line)

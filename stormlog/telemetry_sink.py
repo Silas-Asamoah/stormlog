@@ -415,23 +415,27 @@ class AppendOnlyTelemetrySink:
             if removable is None:
                 return
 
-            path = _resolve_segment_path(self.root_dir, removable.filename)
-            if path is None:
-                self._segments.remove(removable)
-                continue
-            try:
-                if path.is_symlink():
-                    raise OSError(f"refusing to unlink symlink segment: {path.name}")
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                # Kept, and retried at the next flush.
-                self._record_flush_failure_locked(exc, time.monotonic())
-                if not self._bounded:
-                    raise
+            if not self._unlink_removable_locked(removable):
                 return
             self._segments.remove(removable)
             self._pruned_segment_count += 1
             self._pruned_bytes += removable.size_bytes
+
+    def _unlink_removable_locked(self, removable: TelemetrySinkSegment) -> bool:
+        path = _resolve_segment_path(self.root_dir, removable.filename)
+        if path is None:
+            return True
+        try:
+            if path.is_symlink():
+                raise OSError(f"refusing to unlink symlink segment: {path.name}")
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            # Kept, and retried at the next flush.
+            self._record_flush_failure_locked(exc, time.monotonic())
+            if not self._bounded:
+                raise
+            return False
+        return True
 
     def _current_segment(self) -> TelemetrySinkSegment | None:
         if not self._segments:
