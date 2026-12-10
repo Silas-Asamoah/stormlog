@@ -1883,3 +1883,163 @@ def test_the_reply_names_its_media_type_with_the_receivers_own_constant() -> Non
     assert head.startswith(b"HTTP/1.0 200") or head.startswith(b"HTTP/1.1 200")
     assert b"\r\nContent-Type: application/json\r\n" in head + b"\r\n"
     assert content == b"{}"
+
+
+def _post_json_status(listen: str, body: bytes) -> int:
+    request = (
+        b"POST /v1/traces HTTP/1.1\r\nHost: collector\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: %d\r\n\r\n" % len(body)
+    ) + body
+    head = _raw_post(listen, request).split(b"\r\n", 1)[0]
+    return int(head.split()[1])
+
+
+def test_receiver_caps_cumulative_spans_and_bytes_across_drains() -> None:
+    limits = ReceiverLimits(max_total_spans=2)
+    with _receiver(limits=limits) as receiver:
+        first = _post_json_status(receiver.listen, JSON_EXPORT)
+        assert first == 200
+        assert len(receiver.drain()) == 1
+        second = _post_json_status(receiver.listen, JSON_EXPORT)
+        assert second == 200
+        assert len(receiver.drain()) == 1
+        # Even after draining the queue, the cumulative cap refuses further spans.
+        third = _post_json_status(receiver.listen, JSON_EXPORT)
+        assert third == 429
+        assert receiver.drain() == []
+        assert receiver.stats.dropped_budget_exceeded == 1
+
+    byte_limits = ReceiverLimits(max_total_bytes=3 * SPAN_BYTES)
+    with _receiver(limits=byte_limits) as receiver:
+        accepted = 0
+        saw_429 = False
+        for _ in range(10):
+            status = _post_json_status(receiver.listen, JSON_EXPORT)
+            if status == 429:
+                saw_429 = True
+                break
+            assert status == 200
+            accepted += len(receiver.drain())
+        assert saw_429 is True
+        assert accepted >= 1
+        assert receiver.stats.dropped_budget_exceeded >= 1
+
+
+def test_receiver_enforces_auth_token_and_non_loopback_guard() -> None:
+    with pytest.raises(ValueError, match="auth_token"):
+        OtlpSpanReceiver(
+            listen="0.0.0.0:0",
+            session_id="s",
+            run_id="r",
+        )
+
+    receiver = OtlpSpanReceiver(
+        listen="127.0.0.1:0",
+        session_id="s",
+        run_id="r",
+        auth_token="receiver-secret-token",
+    )
+    receiver.start()
+    try:
+        unauth = (
+            b"POST /v1/traces HTTP/1.1\r\nHost: collector\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n" % len(JSON_EXPORT)
+        ) + JSON_EXPORT
+        assert _raw_post(receiver.listen, unauth).startswith(b"HTTP/1.1 401")
+        assert receiver.stats.unauthorized == 1
+        assert receiver.drain() == []
+
+        authed = (
+            b"POST /v1/traces HTTP/1.1\r\nHost: collector\r\n"
+            b"Authorization: Bearer receiver-secret-token\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n" % len(JSON_EXPORT)
+        ) + JSON_EXPORT
+        assert _raw_post(receiver.listen, authed).startswith(b"HTTP/1.1 200")
+        assert len(receiver.drain()) == 1
+    finally:
+        receiver.stop()
+
+
+def test_receiver_drops_unverified_spans_when_active_run_verification_is_on() -> None:
+    receiver = OtlpSpanReceiver(
+        listen="127.0.0.1:0",
+        session_id="sess-active",
+        run_id="run-active",
+        verify_active_run=True,
+    )
+    receiver.start()
+    try:
+        forged_body = json.dumps(
+            {
+                "resourceSpans": [
+                    {
+                        "scopeSpans": [
+                            {
+                                "spans": [
+                                    {
+                                        "traceId": "aa" * 16,
+                                        "spanId": "11" * 8,
+                                        "name": "llm_request",
+                                        "startTimeUnixNano": "1000",
+                                        "endTimeUnixNano": "2000",
+                                        "attributes": [
+                                            {
+                                                "key": "gen_ai.request.id",
+                                                "value": {
+                                                    "stringValue": "stormlog-other-run-9"
+                                                },
+                                            }
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        assert _post_json_status(receiver.listen, forged_body) == 200
+        assert receiver.drain() == []
+        assert receiver.stats.rejected_unverified == 1
+        assert receiver.stats.spans == 0
+
+        receiver.register_request("stormlog-run-active-req1", trace_id="bb" * 16)
+        legit_body = json.dumps(
+            {
+                "resourceSpans": [
+                    {
+                        "scopeSpans": [
+                            {
+                                "spans": [
+                                    {
+                                        "traceId": "cc" * 16,
+                                        "spanId": "22" * 8,
+                                        "name": "llm_request",
+                                        "startTimeUnixNano": "1000",
+                                        "endTimeUnixNano": "2000",
+                                        "attributes": [
+                                            {
+                                                "key": "gen_ai.request.id",
+                                                "value": {
+                                                    "stringValue": "cmpl-stormlog-run-active-req1-0"
+                                                },
+                                            }
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        assert _post_json_status(receiver.listen, legit_body) == 200
+        records = receiver.drain()
+        assert len(records) == 1
+        assert records[0].run_id == "run-active"
+        assert records[0].request_id == "stormlog-run-active-req1"
+    finally:
+        receiver.stop()

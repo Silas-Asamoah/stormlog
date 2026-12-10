@@ -17,7 +17,9 @@ marks the derived stage windows as estimates.
 
 from __future__ import annotations
 
+import hmac
 import io
+import ipaddress
 import json
 import socket
 import sys
@@ -512,6 +514,9 @@ class ReceiverStats:
     scan_timeouts: int = 0
     too_many_spans: int = 0
     dropped_queue_full: int = 0
+    dropped_budget_exceeded: int = 0
+    unauthorized: int = 0
+    rejected_unverified: int = 0
     by_media: dict[str, int] = field(default_factory=dict)
 
 
@@ -592,6 +597,8 @@ class ReceiverLimits:
     max_spans_per_body: int = 10_000
     max_queued_spans: int = 100_000
     max_queued_bytes: int = 64 * 1024 * 1024
+    max_total_spans: int = 500_000
+    max_total_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
@@ -750,17 +757,29 @@ class OtlpSpanReceiver:
         session_id: str,
         run_id: str,
         limits: ReceiverLimits | None = None,
+        auth_token: str | None = None,
+        verify_active_run: bool = False,
     ) -> None:
         host, port = parse_listen_address(listen)
+        if not _is_loopback_host(host) and not auth_token:
+            raise ValueError(
+                "non-loopback OTLP span receiver requires an explicit auth_token"
+            )
         self.session_id = session_id
         self.run_id = run_id
         self.limits = limits or ReceiverLimits()
+        self._auth_token = auth_token
+        self._verify_active_run = verify_active_run
+        self._expected_request_ids: set[str] = set()
+        self._expected_trace_ids: set[str] = set()
         self.protobuf_available = otlp_protobuf_available()
         self._rates = protobuf_rates()
         self.stats = ReceiverStats()
         # Each queued span with the bytes it is charged; guarded by _lock.
         self._queue: deque[tuple[VllmSpanRecord, int]] = deque()
         self._queued_bytes = 0
+        self._total_spans = 0
+        self._total_bytes = 0
         self._inflight_bytes = 0
         self._lock = threading.Lock()
         self._stopped = False
@@ -917,6 +936,19 @@ class OtlpSpanReceiver:
         """True once ``stop`` has run: the listener is closed for good."""
         return self._stopped
 
+    def register_request(
+        self,
+        request_id: str | None = None,
+        *,
+        trace_id: str | None = None,
+    ) -> None:
+        """Register an active-run request/trace identity so incoming spans can be verified."""
+        with self._lock:
+            if request_id:
+                self._expected_request_ids.add(request_id)
+            if trace_id:
+                self._expected_trace_ids.add(trace_id.lower())
+
     def drain(self) -> list[VllmSpanRecord]:
         with self._lock:
             records = [record for record, _size in self._queue]
@@ -929,6 +961,11 @@ class OtlpSpanReceiver:
             _respond(handler, 404, b"", "text/plain")
             return
         self._count("requests")
+        if not self._authorized(handler):
+            self._count("unauthorized")
+            handler.close_connection = True
+            _try_respond(handler, 401)
+            return
         reservation = _Reservation()
         try:
             if self._reserve(handler, reservation, _admission_bytes(handler)):
@@ -936,6 +973,18 @@ class OtlpSpanReceiver:
         finally:
             with self._lock:
                 self._inflight_bytes -= reservation.bytes
+
+    def _authorized(self, handler: BaseHTTPRequestHandler) -> bool:
+        expected = self._auth_token
+        if expected is None:
+            return True
+        auth = handler.headers.get("Authorization") or ""
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() == "bearer" and token:
+            if hmac.compare_digest(token.strip(), expected):
+                return True
+        alt = (handler.headers.get("X-Stormlog-Token") or "").strip()
+        return bool(alt) and hmac.compare_digest(alt, expected)
 
     def _reserve(
         self, handler: BaseHTTPRequestHandler, reservation: _Reservation, amount: int
@@ -996,8 +1045,13 @@ class OtlpSpanReceiver:
         if len(spans) > self.limits.max_spans_per_body:
             self._refuse_too_many(handler)
             return
-        if not self._enqueue(spans, media, handler.client_address[0]):
+        outcome = self._enqueue(spans, media, handler.client_address[0])
+        if outcome == "busy":
             _respond_busy(handler)
+            return
+        if outcome == "budget":
+            handler.close_connection = True
+            _try_respond(handler, 429)
             return
         # An empty ExportTraceServiceResponse is valid in either encoding. Name
         # it with our own constant, never the request's header text.
@@ -1179,27 +1233,52 @@ class OtlpSpanReceiver:
         with self._lock:
             setattr(self.stats, name, getattr(self.stats, name) + 1)
 
-    def _enqueue(self, spans: list[RawSpan], media: str, peer: str) -> bool:
-        """Queue every span of one body, or none; False when it does not fit.
+    def _filter_verified(self, spans: list[RawSpan]) -> list[RawSpan]:
+        if not self._verify_active_run:
+            return spans
+        with self._lock:
+            expected_req = set(self._expected_request_ids)
+            expected_trace = set(self._expected_trace_ids)
+        verified = [
+            raw for raw in spans if _span_matches_run(raw, expected_req, expected_trace)
+        ]
+        rejected = len(spans) - len(verified)
+        if rejected:
+            with self._lock:
+                self.stats.rejected_unverified += rejected
+        return verified
 
-        Each span is charged what it holds (``retained_bytes``), before its
-        record is built. The spans of one resource share its resource and
-        scope and one clock-domain string, charged once.
+    def _enqueue(self, spans: list[RawSpan], media: str, peer: str) -> str:
+        """Queue every verified span of one body, or none.
+
+        Returns ``"ok"``, ``"busy"`` (transient queue cap), or ``"budget"``
+        (cumulative run-lifetime span or byte cap exhausted).
         """
-        domains = {id(raw.resource): raw.resource for raw in spans}
+        accepted = self._filter_verified(spans)
+        if not accepted:
+            return "ok"
+        domains = {id(raw.resource): raw.resource for raw in accepted}
         clocks = {key: span_clock_domain(res, peer) for key, res in domains.items()}
-        sizes = retained_bytes(spans, clocks)
+        sizes = retained_bytes(accepted, clocks)
         charge = sum(sizes)
         with self._lock:
+            if (
+                self._total_spans + len(accepted) > self.limits.max_total_spans
+                or self._total_bytes + charge > self.limits.max_total_bytes
+            ):
+                self.stats.dropped_budget_exceeded += len(accepted)
+                return "budget"
             fits = (
-                len(self._queue) + len(spans) <= self.limits.max_queued_spans
+                len(self._queue) + len(accepted) <= self.limits.max_queued_spans
                 and self._queued_bytes + charge <= self.limits.max_queued_bytes
             )
             if not fits:
-                self.stats.dropped_queue_full += len(spans)
-                return False
+                self.stats.dropped_queue_full += len(accepted)
+                return "busy"
             # Charged first, so a concurrent body cannot take the same room.
             self._queued_bytes += charge
+            self._total_spans += len(accepted)
+            self._total_bytes += charge
         received_at_ns = time.time_ns()
         records = [
             span_record(
@@ -1210,13 +1289,15 @@ class OtlpSpanReceiver:
                 clock_domain=clocks[id(raw.resource)],
                 received_at_ns=received_at_ns,
             )
-            for raw in spans
+            for raw in accepted
         ]
         with self._lock:
             self._queue.extend(zip(records, sizes))
-            self.stats.spans += len(spans)
-            self.stats.by_media[media] = self.stats.by_media.get(media, 0) + len(spans)
-        return True
+            self.stats.spans += len(accepted)
+            self.stats.by_media[media] = self.stats.by_media.get(media, 0) + len(
+                accepted
+            )
+        return "ok"
 
     def config_record(self) -> dict[str, Any]:
         return {
@@ -1248,6 +1329,9 @@ class OtlpSpanReceiver:
                 "scan_timeouts": self.stats.scan_timeouts,
                 "too_many_spans": self.stats.too_many_spans,
                 "dropped_queue_full": self.stats.dropped_queue_full,
+                "dropped_budget_exceeded": self.stats.dropped_budget_exceeded,
+                "unauthorized": self.stats.unauthorized,
+                "rejected_unverified": self.stats.rejected_unverified,
                 "queued": len(self._queue),
                 "spans_by_media": dict(self.stats.by_media),
             }
@@ -1362,6 +1446,32 @@ def span_capability_event(
         collected=collected,
         metadata={**metadata, **_DETAILED_TRACE_NOTE},
     )
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _span_matches_run(
+    raw: RawSpan,
+    expected_request_ids: set[str],
+    expected_trace_ids: set[str],
+) -> bool:
+    raw_req_id = raw.attributes.get(REQUEST_ID_ATTRIBUTE)
+    if isinstance(raw_req_id, str):
+        extracted = request_id_from_span_id(raw_req_id)
+        if raw_req_id in expected_request_ids or (
+            extracted is not None and extracted in expected_request_ids
+        ):
+            return True
+    if raw.trace_id and raw.trace_id.lower() in expected_trace_ids:
+        return True
+    return False
 
 
 def parse_listen_address(listen: str) -> tuple[str, int]:
