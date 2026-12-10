@@ -433,15 +433,15 @@ def test_publication_syncs_in_order(
     with writer.file("incident.jsonl") as out:
         out.write(b"x\n")
     writer.publish()
-    assert synced == [
+    assert synced[:5] == [
         "incidents",
         "incident.jsonl",  # closing the file
         "incident.jsonl",  # the generation, file by file
         "gen-0",
         incident_id,  # the generation's entry in the bundle
-        "manifest.json.tmp",
-        incident_id,  # the manifest's rename
     ]
+    assert synced[5].startswith("manifest.json.") and synced[5].endswith(".tmp")
+    assert synced[6:] == [incident_id]  # the manifest's rename
 
 
 def test_a_generation_holds_at_most_its_file_cap(tmp_path: Path) -> None:

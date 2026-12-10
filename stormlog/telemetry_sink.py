@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
+from ._safe_fs import atomic_write_text
 from .collector_health import collector_retry_delay_seconds
 from .session import (
     SESSION_STATUS_COMPLETED,
@@ -597,9 +598,11 @@ class AppendOnlyTelemetrySink:
             ],
             "segments": [asdict(segment) for segment in self._segments],
         }
-        temp_path = self._manifest_path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        temp_path.replace(self._manifest_path)
+        atomic_write_text(
+            self._manifest_path,
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     def _diagnostics_locked(self) -> dict[str, int]:
         retained_bytes = sum(segment.size_bytes for segment in self._segments)

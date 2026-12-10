@@ -391,7 +391,9 @@ class _Segment:
         """Append the whole line, or leave the file as it was."""
         try:
             if self._fd is None:
-                self._fd = os.open(
+                from ..._safe_fs import open_nofollow
+
+                self._fd = open_nofollow(
                     self._path(".jsonl.part"),
                     os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                     0o600,
@@ -512,19 +514,14 @@ def _write_key(path: Path) -> bytes:
 
 
 def _replace_json(path: Path, payload: dict[str, Any]) -> bool:
+    from ..._safe_fs import atomic_write_bytes
+
     try:
         data = _dumps(payload).encode()
     except Exception:  # a status field json cannot write
         return False
-    temporary = path.with_name(path.name + ".tmp")
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            if not _write_all(fd, data):
-                return False
-        finally:
-            os.close(fd)
-        os.replace(temporary, path)
+        atomic_write_bytes(path, data, mode=0o600)
     except OSError:
         return False
     return True

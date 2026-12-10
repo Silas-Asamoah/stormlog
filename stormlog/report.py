@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ._safe_fs import stage_bytes
 from .exit_codes import VERDICT_STATUSES, verdict_status
 
 REPORT_FORMAT = "stormlog.report"
@@ -220,12 +221,12 @@ def write_report(path: Path, report: Mapping[str, Any]) -> None:
     one, never a truncated file.
     """
     validate_report(report)
-    tmp_path = path.with_name(path.name + ".tmp")
+    # allow_nan=False is the last guard: NaN and Infinity are not JSON.
+    data = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    tmp_path = stage_bytes(path, data)
     try:
-        # allow_nan=False is the last guard: NaN and Infinity are not JSON.
-        tmp_path.write_text(
-            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        if path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink: {path}")
         os.replace(tmp_path, path)
     finally:
         with suppress(OSError):
