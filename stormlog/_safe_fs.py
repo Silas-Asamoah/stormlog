@@ -39,15 +39,15 @@ def stage_bytes(
         raise OSError(f"refusing to overwrite symlink: {target}")
     tmp_path, fd = _create_temp_file(parent, target.name, mode)
     try:
-        _write_all_fd(fd, data)
-        if fsync:
-            os.fsync(fd)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
     except BaseException:
-        os.close(fd)
         with suppress(OSError):
             tmp_path.unlink()
         raise
-    os.close(fd)
     return tmp_path
 
 
@@ -99,16 +99,6 @@ def _create_temp_file(parent: Path, stem: str, mode: int) -> tuple[Path, int]:
             continue
         return candidate, fd
     raise OSError(f"could not allocate unique temporary file in {parent}")
-
-
-def _write_all_fd(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    written = 0
-    while written < len(view):
-        chunk = os.write(fd, view[written:])
-        if chunk <= 0:
-            raise OSError("short write made no progress")
-        written += chunk
 
 
 __all__ = [
