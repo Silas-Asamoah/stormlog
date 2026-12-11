@@ -1927,3 +1927,60 @@ def test_run_benchmark_harness_cpu_runtime_integration(
     assert soak["retention_validation"]["passed"] is True
     assert soak["retention_validation"]["checks"]["rollover_observed"] is True
     assert soak["retention_validation"]["checks"]["pruning_observed"] is True
+
+
+def test_record_selected_runtime_without_gate_assets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_runtimes(monkeypatch)
+    output = tmp_path / "record.json"
+    assert (
+        benchmark_harness.main(
+            [
+                "--runtime",
+                "tfmemprof_cpu",
+                "--check",
+                "--gate-mode",
+                "record",
+                "--budgets",
+                str(tmp_path / "missing.json"),
+                "--artifact-root",
+                str(tmp_path / "artifacts"),
+                "--output",
+                str(output),
+            ]
+        )
+        == ExitCode.OK
+    )
+    report = json.loads(output.read_text())
+    assert set(report["runtimes"]) == {"tfmemprof_cpu"}
+    assert report["passed"] and report["metrics"]
+
+
+def test_record_fails_when_selected_runtime_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("Metal unavailable")
+
+    monkeypatch.setattr(benchmark_harness, "_run_runtime_report", unavailable)
+    output = tmp_path / "record.json"
+    assert (
+        benchmark_harness.main(
+            [
+                "--runtime",
+                "mlx_metal",
+                "--check",
+                "--gate-mode",
+                "record",
+                "--artifact-root",
+                str(tmp_path / "artifacts"),
+                "--output",
+                str(output),
+            ]
+        )
+        == ExitCode.GATE_FAILED
+    )
+    assert json.loads(output.read_text())["failure_diagnostics"] == [
+        "mlx_metal: unavailable - Metal unavailable"
+    ]

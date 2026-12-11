@@ -141,6 +141,10 @@ class RuntimeSpec:
 class RuntimeSession:
     """Synthetic tracking session used by the operability harness."""
 
+    def sink_statistics(self) -> Mapping[str, Any]:
+        tracker = getattr(self, "tracker", None)
+        return tracker.get_statistics() if tracker is not None else {}
+
     def start(self) -> None:
         raise NotImplementedError
 
@@ -318,7 +322,117 @@ class TensorFlowRuntimeSession(RuntimeSession):
         }
 
 
+class JAXCPURuntimeSession(RuntimeSession):
+    """Measure phase telemetry on JAX CPU, which can lack allocator counters."""
+
+    def __init__(
+        self,
+        artifact_dir: Path,
+        sampling_interval: float,
+        sink_overrides: Optional[SinkOverrides] = None,
+    ) -> None:
+        tracker_module = importlib.import_module("stormlog.jax.tracker")
+        self.tracker = tracker_module.MemoryTracker(
+            device_index="cpu",
+            sampling_interval=sampling_interval,
+            enable_logging=False,
+            telemetry_sink_config=_telemetry_sink_config(artifact_dir, sink_overrides),
+        )
+        if getattr(self.tracker._device, "platform", None) != "cpu":
+            raise RuntimeError("The JAX CPU benchmark requires a native CPU device")
+        self.output_path = artifact_dir / "events.json"
+
+    def start(self) -> None:
+        self.tracker._session_start_time = time.time()
+        self.tracker._ensure_session_summary()
+        self.tracker.tracking = True
+
+    def emit_sample(self, index: int) -> None:
+        # Each logical step writes the two public tracker phase boundaries.
+        with self.tracker.phase("benchmark"):
+            pass
+
+    def finish(self) -> dict[str, Any]:
+        result = self.tracker.stop_tracking()
+        stats = self.tracker.get_statistics()
+        if (
+            stats["final_retained_bytes"] == 0
+            or result.session_summary.status != "completed"
+        ):
+            raise RuntimeError("Incomplete JAX CPU telemetry session")
+        _write_json(
+            self.output_path,
+            {
+                "events": result.telemetry_events,
+                "device_memory_available": result.device_memory_available,
+                "device_memory_unavailable_reason": result.device_memory_unavailable_reason,
+            },
+        )
+        return {
+            "stats": stats,
+            "event_count": result.history_retained_events
+            + result.history_dropped_events,
+            "collector_failure_event_count": stats["collector_failure_event_count"],
+            "output_path": str(self.output_path),
+        }
+
+
+class MLXRuntimeSession(RuntimeSession):
+    """Sample the native Metal allocator synchronously at the tracker interval."""
+
+    def __init__(
+        self,
+        artifact_dir: Path,
+        sampling_interval: float,
+        sink_overrides: Optional[SinkOverrides] = None,
+    ) -> None:
+        tracker_module = importlib.import_module("stormlog.mlx.tracker")
+        self.tracker = tracker_module.MemoryTracker(
+            sampling_interval=sampling_interval,
+            telemetry_sink_config=_telemetry_sink_config(artifact_dir, sink_overrides),
+        )
+        self.output_path = artifact_dir / "track.json"
+
+    def start(self) -> None:
+        self.tracker._start_session()
+        self.tracker._sample("start")
+
+    def emit_sample(self, index: int) -> None:
+        self.tracker._sample()
+
+    def sink_statistics(self) -> Mapping[str, Any]:
+        return self.tracker._sink.get_diagnostics()
+
+    def finish(self) -> dict[str, Any]:
+        result = self.tracker.stop_tracking()
+        if (
+            result.session_summary.status != "completed"
+            or result.valid_samples != result.total_samples
+        ):
+            raise RuntimeError("Incomplete native MLX tracking session")
+        self.tracker.export(self.output_path)
+        return {
+            "stats": {
+                **result.sink_diagnostics,
+                "collector_health_status": result.health["collector_health_status"],
+                "history_dropped_events": result.history_dropped_events,
+                "history_dropped_samples": result.history_dropped_samples,
+                "history_dropped_alerts": result.history_dropped_alerts,
+                "history_retained_events": len(result.telemetry_events),
+                "history_retained_samples": len(result.samples),
+                "history_retained_alerts": len(result.alerts),
+            },
+            "event_count": result.total_events,
+            "collector_failure_event_count": result.total_samples
+            - result.valid_samples,
+            "output_path": str(self.output_path),
+        }
+
+
+_DEFAULT_RUNTIME_NAMES = ("gpumemprof_cpu", "tfmemprof_cpu")
 _RUNTIME_SPECS: dict[str, RuntimeSpec] = {
+    "jax_cpu": RuntimeSpec("jax_cpu", 1.0, JAXCPURuntimeSession),
+    "mlx_metal": RuntimeSpec("mlx_metal", 0.1, MLXRuntimeSession),
     "gpumemprof_cpu": RuntimeSpec(
         name="gpumemprof_cpu",
         default_interval=0.1,
@@ -754,15 +868,12 @@ def _run_retention_validation(
         for index in range(sample_limit):
             session.emit_sample(index)
             if index % 25 == 0:
-                # All session implementations surface up-to-date sink stats through
-                # tracker statistics, so we can inspect progress without finalizing.
-                if hasattr(session, "tracker"):
-                    last_stats = dict(getattr(session, "tracker").get_statistics())
-                    if (
-                        int(last_stats.get("rollover_count", 0)) > 0
-                        and int(last_stats.get("pruned_segment_count", 0)) > 0
-                    ):
-                        break
+                last_stats = dict(session.sink_statistics())
+                if (
+                    int(last_stats.get("rollover_count", 0)) > 0
+                    and int(last_stats.get("pruned_segment_count", 0)) > 0
+                ):
+                    break
 
         finish_attempted = True
         session_report = session.finish()
@@ -1381,6 +1492,8 @@ def _load_gate_assets(
     tolerances_path: Optional[Path],
 ) -> dict[str, Any]:
     """Load the assets a gate mode needs and check them against ``config``."""
+    if gate_mode == "record":
+        return {}
     if gate_mode == "budget":
         if budgets_path is None:
             raise ValueError("Budget gate mode requires a budgets path")
@@ -1411,6 +1524,9 @@ def _apply_gate_checks(
     metrics: Mapping[str, float],
 ) -> None:
     """Evaluate the loaded gate assets against ``metrics`` into ``report``."""
+    if gate_mode == "record":
+        report["passed"] = True  # Runtime and retention diagnostics still apply.
+        return
     if gate_mode == "budget":
         checks = evaluate_budgets(metrics, assets["budgets"])
         report["config"]["budgets_path"] = str(assets["budgets_path"])
@@ -1450,7 +1566,7 @@ def run_benchmark_harness(
     if mode not in {"overhead", "soak", "all"}:
         raise ValueError(f"Unsupported mode: {mode}")
 
-    selected_runtime_names = runtime_names or list(_RUNTIME_SPECS.keys())
+    selected_runtime_names = runtime_names or list(_DEFAULT_RUNTIME_NAMES)
     missing_runtimes = [
         name for name in selected_runtime_names if name not in _RUNTIME_SPECS
     ]
@@ -1536,11 +1652,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--mode", choices=["overhead", "soak", "all"], default=DEFAULT_MODE
     )
+    parser.add_argument(
+        "--runtime",
+        dest="runtime_names",
+        action="append",
+        choices=sorted(_RUNTIME_SPECS),
+        help="Select a runtime. Repeat to select several.",
+    )
     parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument("--allocation-kb", type=int, default=DEFAULT_ALLOCATION_KB)
     parser.add_argument(
         "--gate-mode",
-        choices=["budget", "regression"],
+        choices=["budget", "regression", "record"],
         default=DEFAULT_GATE_MODE,
         help="Gate mode to evaluate when --check is used.",
     )
@@ -1581,6 +1704,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     tolerances_path = args.tolerances or _default_runtime_tolerances_path()
     try:
         report = run_benchmark_harness(
+            runtime_names=args.runtime_names,
             profile=args.profile,
             mode=args.mode,
             iterations=args.iterations,

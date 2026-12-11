@@ -476,6 +476,34 @@ jobs:
                   name: benchmark-regression-artifacts
                   path: artifacts/benchmarks/
 
+    jax-cpu-benchmark:
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: read
+        env:
+            JAX_PLATFORMS: cpu
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+              with:
+                  python-version: "3.12"
+            - name: Install JAX CPU
+              run: python -m pip install '.[jax]' 'jax==0.11.2'
+            - name: Benchmark JAX CPU telemetry
+              run: |
+                  python -m examples.cli.benchmark_harness --check --runtime jax_cpu \
+                    --profile pr --mode all --gate-mode record \
+                    --overhead-scratch-root /dev/shm/stormlog-benchmark \
+                    --output artifacts/benchmarks/jax_cpu.json
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              if: always()
+              with:
+                  name: benchmark-jax-cpu
+                  path: artifacts/benchmarks/jax_cpu.json
+                  if-no-files-found: error
+
     memory-operability-budget:
         if: github.event_name == 'schedule'
         runs-on: ubuntu-24.04

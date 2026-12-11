@@ -1,0 +1,27 @@
+name: Native MLX Metal benchmark
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+    mlx-metal-benchmark:
+        runs-on: [self-hosted, macOS, ARM64, mlx-inference]
+        timeout-minutes: 30
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Benchmark the native MLX tracker
+              run: |
+                  python3 -m examples.cli.benchmark_harness --check --runtime mlx_metal \
+                    --profile pr --mode all --gate-mode record \
+                    --output artifacts/benchmarks/mlx_metal.json
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              if: always()
+              with:
+                  name: benchmark-mlx-metal
+                  path: artifacts/benchmarks/mlx_metal.json
+                  if-no-files-found: error

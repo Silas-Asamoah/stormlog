@@ -9,8 +9,9 @@
 The v0.4 benchmark harness measures always-on monitoring as a benchmarked
 operability budget, not just as a point-in-time benchmark.
 
-It still supports the same two gate modes:
+It supports three gate modes:
 
+- `record`: collect metrics and check runtime health and retention during calibration
 - `budget`: compare current metrics to absolute max thresholds
 - `regression`: compare current metrics to a checked-in baseline plus allowed deltas
 
@@ -22,6 +23,23 @@ On top of that, v0.4 extends the benchmark coverage to:
 - rollover and retention validation
 - history truncation diagnostics
 - actionable failure reporting
+
+### New benchmark lanes: JAX CPU and native MLX
+
+Select a new lane with `--runtime jax_cpu` or `--runtime mlx_metal`.
+The default invocation runs the original two CPU lanes. All four use the
+same reference allocation workload, overhead trial selection, process RSS
+checkpoints and forced-retention exercise.
+
+- **JAX CPU** uses a real CPU device and the JAX tracker's phase API. Each
+  timed step opens and closes a phase, producing two sink events. JAX CPU
+  can lack device allocator counters. The exported report preserves that
+  capability information, and soak RSS comes from the host process.
+- **Native MLX** reads the Metal process allocator through the MLX tracker
+  and emits one sample per step. The runtime requires a usable Metal device.
+  The dedicated `Native MLX Metal benchmark` workflow runs on a manually
+  selected revision on the project's Apple Silicon runner. PR CI runs the
+  JAX CPU benchmark on Ubuntu. Both workflows publish the JSON report.
 
 ## Default operating assumptions
 
