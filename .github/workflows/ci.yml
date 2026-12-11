@@ -477,6 +477,10 @@ jobs:
                   path: artifacts/benchmarks/
 
     jax-cpu-benchmark:
+        strategy:
+            fail-fast: false
+            matrix:
+                sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         runs-on: ubuntu-24.04
         permissions:
             contents: read
@@ -500,7 +504,7 @@ jobs:
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               if: always()
               with:
-                  name: benchmark-jax-cpu
+                  name: benchmark-jax-cpu-${{ matrix.sample }}
                   path: artifacts/benchmarks/jax_cpu.json
                   if-no-files-found: error
 
