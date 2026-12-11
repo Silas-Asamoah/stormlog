@@ -898,10 +898,10 @@ def test_regression_gate_catches_injected_sleep_per_sample(
 
 # Off-CPU cost per emitted sample at which the shipped v0.4 regression gate
 # flips for runtime_overhead_pct, given a tracked run at the baseline's CPU
-# overhead and a 0.10 s unprofiled workload: (778.51 + 150 - 735.28) points of
+# overhead and a 0.10 s unprofiled workload: (706.23 + 150 - 706.38) points of
 # a 0.10 s reference spread over 5,000 samples. A baseline or tolerance change
 # that moves this number changes the gate's resolution and must be deliberate.
-OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE = 38.6
+OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE = 30.0
 
 
 def _overhead_metrics_for_off_cpu_cost(
@@ -972,8 +972,8 @@ def test_regression_gate_resolution_for_off_cpu_cost_per_sample() -> None:
             tolerances,
         )
 
-    below = _gate(38.0)
-    above = _gate(39.0)
+    below = _gate(OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE - 0.5)
+    above = _gate(OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE + 0.5)
 
     assert below[cpu_metric]["delta"] == pytest.approx(0.0, abs=1e-9)
     assert below[runtime_metric]["passed"] is True, below
