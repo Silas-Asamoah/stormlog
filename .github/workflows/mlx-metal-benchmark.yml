@@ -1,6 +1,13 @@
 name: Native MLX Metal benchmark
 
-on: workflow_dispatch
+on:
+    workflow_dispatch:
+        inputs:
+            gate_mode:
+                description: Use regression on the reference M5 Pro or record to measure another runner
+                type: choice
+                options: [regression, record]
+                default: regression
 
 permissions: {}
 
@@ -14,10 +21,21 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+            - name: Check the reference hardware for regression comparisons
+              if: inputs.gate_mode == 'regression'
+              run: |
+                  python3 - <<'PYTHON'
+                  import mlx.core as mx
+                  chip = mx.device_info()["device_name"]
+                  if chip != "Apple M5 Pro":
+                      raise SystemExit(f"Reference chip is Apple M5 Pro, found {chip}. Select record to collect this runner.")
+                  PYTHON
             - name: Benchmark the native MLX tracker
+              env:
+                  GATE_MODE: ${{ inputs.gate_mode }}
               run: |
                   python3 -m examples.cli.benchmark_harness --check --runtime mlx_metal \
-                    --profile pr --mode all --gate-mode record \
+                    --profile pr --mode all --gate-mode "$GATE_MODE" \
                     --output artifacts/benchmarks/mlx_metal.json
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               if: always()

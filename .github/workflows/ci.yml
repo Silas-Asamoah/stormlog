@@ -477,10 +477,6 @@ jobs:
                   path: artifacts/benchmarks/
 
     jax-cpu-benchmark:
-        strategy:
-            fail-fast: false
-            matrix:
-                sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         runs-on: ubuntu-24.04
         permissions:
             contents: read
@@ -498,13 +494,13 @@ jobs:
             - name: Benchmark JAX CPU telemetry
               run: |
                   python -m examples.cli.benchmark_harness --check --runtime jax_cpu \
-                    --profile pr --mode all --gate-mode record \
+                    --profile pr --mode all --gate-mode regression \
                     --overhead-scratch-root /dev/shm/stormlog-benchmark \
                     --output artifacts/benchmarks/jax_cpu.json
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               if: always()
               with:
-                  name: benchmark-jax-cpu-${{ matrix.sample }}
+                  name: benchmark-jax-cpu
                   path: artifacts/benchmarks/jax_cpu.json
                   if-no-files-found: error
 

@@ -31,6 +31,11 @@ the flaky benchmark memory gates
 
 ### Added
 
+- Added JAX CPU phase-telemetry and native MLX Metal allocator benchmark lanes
+  to the v0.4 harness. Both measure tracker overhead, sink sizes, and soak RSS.
+  The existing CPU fallback and TensorFlow CPU lanes also have refreshed CI
+  baselines. See [the benchmark harness guide](docs/benchmark_harness.md).
+
 - Selection-versus-baseline outlier comparison
   ([#114](https://github.com/Silas-Asamoah/stormlog/issues/114)).
   `stormlog query compare rank|window|session|fingerprint` and

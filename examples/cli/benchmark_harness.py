@@ -71,8 +71,14 @@ class SinkOverrides(TypedDict, total=False):
     retention_max_total_bytes: int
 
 
-def _default_runtime_baseline_path() -> Path:
-    return REPO_ROOT / "docs" / "benchmarks" / "v0.4_baseline.json"
+_SINGLE_LANE_BASELINES = {"jax_cpu", "mlx_metal"}
+
+
+def _default_runtime_baseline_path(runtime: Optional[str] = None) -> Path:
+    directory = REPO_ROOT / "docs" / "benchmarks"
+    if runtime in _SINGLE_LANE_BASELINES:
+        return directory / f"v0.4_{runtime}_baseline.json"
+    return directory / "v0.4_baseline.json"
 
 
 def _default_runtime_tolerances_path() -> Path:
@@ -394,8 +400,12 @@ class MLXRuntimeSession(RuntimeSession):
         self.output_path = artifact_dir / "track.json"
 
     def start(self) -> None:
-        self.tracker._start_session()
-        self.tracker._sample("start")
+        try:
+            self.tracker._start_session()
+            self.tracker._sample("start")
+        except BaseException:
+            self.tracker._stop_best_effort("incomplete")
+            raise
 
     def emit_sample(self, index: int) -> None:
         self.tracker._sample()
@@ -407,6 +417,7 @@ class MLXRuntimeSession(RuntimeSession):
         result = self.tracker.stop_tracking()
         if (
             result.session_summary.status != "completed"
+            or result.sink_diagnostics["final_retained_bytes"] == 0
             or result.valid_samples != result.total_samples
         ):
             raise RuntimeError("Incomplete native MLX tracking session")
@@ -1421,6 +1432,8 @@ def _run_runtime_report(
         "status": "ok",
         "default_interval": spec.default_interval,
     }
+    if spec.name == "jax_cpu":
+        runtime_report["sample_unit"] = "phase_enter_exit_pair"
     if mode in {"overhead", "all"}:
         runtime_report["overhead"] = _run_overhead_report(
             spec,
@@ -1654,20 +1667,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--runtime",
-        dest="runtime_names",
-        action="append",
         choices=sorted(_RUNTIME_SPECS),
-        help="Select a runtime. Repeat to select several.",
+        help="Run one benchmark lane. The default runs gpumemprof_cpu and tfmemprof_cpu.",
     )
     parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS)
     parser.add_argument("--allocation-kb", type=int, default=DEFAULT_ALLOCATION_KB)
     parser.add_argument(
         "--gate-mode",
         choices=["budget", "regression", "record"],
-        default=DEFAULT_GATE_MODE,
-        help="Gate mode to evaluate when --check is used.",
+        help="Defaults to regression for JAX CPU and MLX Metal, and budget for the original lanes.",
     )
-    parser.add_argument("--budgets", type=Path, default=DEFAULT_BUDGETS_PATH)
+    parser.add_argument("--budgets", type=Path)
     parser.add_argument("--baseline", type=Path, default=None)
     parser.add_argument("--tolerances", type=Path, default=None)
     parser.add_argument("--artifact-root", type=Path, default=DEFAULT_ARTIFACT_ROOT)
@@ -1689,6 +1699,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Exit with GATE_FAILED (4) when any gate fails instead of 0.",
     )
     args = parser.parse_args(argv)
+    single_lane = args.runtime in _SINGLE_LANE_BASELINES
+    if args.gate_mode is None:
+        args.gate_mode = (
+            "regression" if single_lane and args.budgets is None else DEFAULT_GATE_MODE
+        )
+    if single_lane and args.gate_mode == "budget" and args.budgets is None:
+        parser.error(f"Pass --budgets for {args.runtime} or use --gate-mode record.")
 
     if (
         args.gate_mode == "regression"
@@ -1700,17 +1717,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             "pass --baseline and --tolerances explicitly for other profiles."
         )
 
-    baseline_path = args.baseline or _default_runtime_baseline_path()
+    baseline_path = args.baseline or _default_runtime_baseline_path(args.runtime)
     tolerances_path = args.tolerances or _default_runtime_tolerances_path()
     try:
         report = run_benchmark_harness(
-            runtime_names=args.runtime_names,
+            runtime_names=[args.runtime] if args.runtime else None,
             profile=args.profile,
             mode=args.mode,
             iterations=args.iterations,
             allocation_kb=args.allocation_kb,
             gate_mode=args.gate_mode,
-            budgets_path=args.budgets if args.gate_mode == "budget" else None,
+            budgets_path=(
+                (args.budgets or DEFAULT_BUDGETS_PATH)
+                if args.gate_mode == "budget"
+                else None
+            ),
             baseline_path=baseline_path if args.gate_mode == "regression" else None,
             tolerances_path=(
                 tolerances_path if args.gate_mode == "regression" else None

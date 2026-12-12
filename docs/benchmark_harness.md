@@ -24,7 +24,7 @@ On top of that, v0.4 extends the benchmark coverage to:
 - history truncation diagnostics
 - actionable failure reporting
 
-### New benchmark lanes: JAX CPU and native MLX
+## New JAX CPU and native MLX benchmark lanes
 
 Select a new lane with `--runtime jax_cpu` or `--runtime mlx_metal`.
 The default invocation runs the original two CPU lanes. All four use the
@@ -32,14 +32,33 @@ same reference allocation workload, overhead trial selection, process RSS
 checkpoints and forced-retention exercise.
 
 - **JAX CPU** uses a real CPU device and the JAX tracker's phase API. Each
-  timed step opens and closes a phase, producing two sink events. JAX CPU
-  can lack device allocator counters. The exported report preserves that
-  capability information, and soak RSS comes from the host process.
+  scheduled sample opens and closes a phase, producing two sink events. JAX CPU
+  can lack device allocator counters. The tracker records counter availability in
+  `events.json`. Soak RSS comes from the host process.
 - **Native MLX** reads the Metal process allocator through the MLX tracker
-  and emits one sample per step. The runtime requires a usable Metal device.
+  and emits one sample per scheduled interval. The runtime requires a usable Metal device.
   The dedicated `Native MLX Metal benchmark` workflow runs on a manually
   selected revision on the project's Apple Silicon runner. PR CI runs the
   JAX CPU benchmark on Ubuntu. Both workflows publish the JSON report.
+
+Run each gate from a source checkout with the corresponding optional
+dependency installed (`.[jax]` or `.[mlx]`).
+
+```bash
+# Ubuntu with a RAM-backed scratch directory
+JAX_PLATFORMS=cpu python -m examples.cli.benchmark_harness --runtime jax_cpu --check \
+  --overhead-scratch-root /dev/shm/stormlog-benchmark --output artifacts/jax_cpu.json
+
+# Apple M5 Pro with native Metal
+python -m examples.cli.benchmark_harness --runtime mlx_metal --check \
+  --output artifacts/mlx_metal.json
+```
+
+Each command selects its own six-hour PR regression baseline. Use
+`--gate-mode record` to collect a different profile, run a single scenario,
+or measure another chip. With `--check`, record mode still fails on an
+unavailable runtime or failed retention checks. Budget mode for a new lane
+requires a matching `--budgets` file.
 
 ## Default operating assumptions
 
@@ -63,8 +82,9 @@ rollover and pruning are exercised even in fast local runs.
 collects the same number of samples that a 24-hour run would emit at the
 runtime’s default interval:
 
-- `gpumemprof_cpu`: `864000` samples at `0.1s`
-- `tfmemprof_cpu`: `86400` samples at `1.0s`
+- `gpumemprof_cpu` and `mlx_metal` each emit `864000` samples at `0.1s`
+- `tfmemprof_cpu` emits `86400` samples at `1.0s`
+- `jax_cpu` emits `86400` phase pairs at `1.0s`
 
 ## Modes
 
@@ -207,7 +227,7 @@ The v0.4 report includes:
 - `config`: comparison config plus runtime-specific sample counts
 - `runtimes`: per-runtime overhead, soak, retention-validation, and diagnostic data
 - `metrics`: flattened per-runtime metrics used for gating
-- `budget_checks` or `regression_checks`
+- `budget_checks` or `regression_checks` when comparing against thresholds
 - `failure_diagnostics`: actionable failures with collector, sink, and history context
 - `passed`
 
@@ -246,9 +266,29 @@ The v0.4 harness reads:
 
 - `docs/benchmarks/v0.4_operating_budget.json`
 - `docs/benchmarks/v0.4_baseline.json`
+- `docs/benchmarks/v0.4_jax_cpu_baseline.json`
+- `docs/benchmarks/v0.4_mlx_metal_baseline.json`
 - `docs/benchmarks/v0.4_tolerances.json`
 
-### Refreshing the PR baseline
+### Calibrating the new lanes
+
+The December 11, 2026 JAX CPU baseline uses the median of each metric from
+[ten Ubuntu jobs in one workflow](https://github.com/Silas-Asamoah/stormlog/actions/runs/48828227866).
+The native MLX baseline uses ten consecutive runs on one Apple M5 Pro with
+local disk storage. Each baseline records its environment and source revision.
+To repeat the measurements, run the matching command above ten times with
+`--gate-mode record` and unique output paths. Check both the runtime status
+and retention checks before taking per-metric medians.
+
+The largest CPU or wall-time increase above the median was about 27 points
+for JAX and 78 points for MLX in the calibration runs. The initial allowances
+are 100 and 250 percentage points respectively, giving room for variation
+across runs. Both lanes use the CPU fallback's byte and RSS allowances.
+The event, sample, file, rollover and pruning counts were constant, so their
+allowed increases are zero. A negative RSS growth value means the process
+released memory between the warmup and final checkpoints.
+
+### Refreshing the original CPU baselines
 
 Telemetry v4 stores the memory-capability declaration in each event so readers
 can interpret individual JSONL records. When an intentional format change

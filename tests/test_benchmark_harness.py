@@ -1984,3 +1984,62 @@ def test_record_fails_when_selected_runtime_is_unavailable(
     assert json.loads(output.read_text())["failure_diagnostics"] == [
         "mlx_metal: unavailable - Metal unavailable"
     ]
+
+
+@pytest.mark.parametrize("lane", ["jax_cpu", "mlx_metal"])
+def test_new_lane_uses_its_own_regression_baseline(
+    lane: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = benchmark_harness.load_regression_baseline(
+        benchmark_harness._default_runtime_baseline_path(lane)
+    )
+    assert set(baseline["config"]["runtimes"]) == {lane}
+    metrics = baseline["metrics"]
+    assert set(metrics) == {f"{lane}.{key}" for key in _BUDGET_METRICS}
+    output = tmp_path / "report.json"
+    argv = [
+        "--runtime",
+        lane,
+        "--check",
+        "--output",
+        str(output),
+        "--artifact-root",
+        str(tmp_path / "artifacts"),
+    ]
+
+    def replay(
+        spec: benchmark_harness.RuntimeSpec, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert spec.name == lane
+        return {
+            "status": "ok",
+            "overhead": {
+                "metrics": {key.split(".")[1]: value for key, value in metrics.items()}
+            },
+        }
+
+    monkeypatch.setattr(benchmark_harness, "_run_runtime_report", replay)
+    assert benchmark_harness.main(argv) == ExitCode.OK
+    report = json.loads(output.read_text())
+    assert set(report["regression_checks"]) == set(metrics)
+    metric = f"{lane}.artifact_growth_bytes"
+    metrics[metric] += report["tolerances"][metric] + 1
+    assert benchmark_harness.main(argv) == ExitCode.GATE_FAILED
+    assert not json.loads(output.read_text())["regression_checks"][metric]["passed"]
+
+
+def test_mlx_benchmark_exercises_real_sink_with_fake_metal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from stormlog.mlx import tracker
+    from tests.mlx_fakes import FakeCore, make_runtime
+
+    core = FakeCore()
+    monkeypatch.setattr(tracker, "MLXRuntime", lambda device_id: make_runtime(core))
+    validation = benchmark_harness._run_retention_validation(
+        benchmark_harness._RUNTIME_SPECS["mlx_metal"], tmp_path / "retention"
+    )
+    assert validation["passed"]
+    assert validation["stats"]["final_retained_bytes"] > 0
+    assert validation["stats"]["history_retained_samples"] > 2
+    assert "active_memory" in core.calls
