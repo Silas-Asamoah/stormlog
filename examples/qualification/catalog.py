@@ -3,7 +3,8 @@
 A type's label is what a correct diagnosis claims (``expects``), which other
 findings are neutral (``secondary`` through one of #218's edges, and
 ``allows``), and its cause class. Its method is how the harness injects it:
-neighbor traffic, pulses to a role's process, a profiler window, or nothing.
+neighbor traffic, a process pulse, a capture, a collector outage, peer
+copies, or an idle control.
 
 Short twins inherit the fault label and use a shorter actuation window.
 """
@@ -24,6 +25,8 @@ from stormlog.infer.qualify.vocabulary import (
     MIXED_PREFILL_INTERFERENCE,
     PREFIX_CACHE_LOSS,
     QUEUE_SATURATION,
+    RANK_DELAY,
+    TRANSFER_DEGRADATION,
 )
 
 from .outages import OUTAGES
@@ -34,8 +37,8 @@ PULSE = "pulse"
 CAPTURE = "capture"
 NOTHING = "none"
 
-# Reserved for campaigns this harness doesn't run yet.
-NOT_YET = ("F5", "R0", "F6")
+TRANSFER = "peer_copy"
+TP_TYPES = ("F5", "R0", "F6")
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,24 @@ CATALOG: dict[str, EpisodeType] = {
             ),
             default_dose={"seconds": 10},
         ),
+        EpisodeType(
+            "F5",
+            "fault",
+            PULSE,
+            (Expectation(RANK_DELAY, "worker", rank=1),),
+            pulse_role="worker_tp1",
+            default_dose={**_PULSE, "rank": 1},
+        ),
+        EpisodeType(
+            "R0",
+            "placebo",
+            PULSE,
+            pulse_role="worker_tp1",
+            default_dose={"pulse_ms": 5, "period_ms": 2000, "rank": 1},
+        ),
+        EpisodeType(
+            "F6", "fault", TRANSFER, _fault(TRANSFER_DEGRADATION, "interconnect")
+        ),
         EpisodeType("P", "placebo", PULSE, pulse_role="sidecar", default_dose=_PULSE),
         EpisodeType("N", "none", NOTHING),
         *(EpisodeType(name, "instrumentation", OUTAGE) for name in OUTAGES),
@@ -175,13 +196,10 @@ def episode_type(name: str) -> EpisodeType:
     """A catalog row.
 
     Raises:
-        ValueError: for a type the catalog doesn't have, or one this
-            harness doesn't run yet.
+        ValueError: for an unknown episode type.
     """
     if name in CATALOG:
         return CATALOG[name]
-    if name.startswith(NOT_YET):
-        raise ValueError(f"episode type {name} is not run by this harness yet")
     raise ValueError(f"unknown episode type {name!r}")
 
 
@@ -192,6 +210,8 @@ __all__ = [
     "NOTHING",
     "OUTAGE",
     "PULSE",
+    "TP_TYPES",
+    "TRANSFER",
     "EpisodeType",
     "episode_type",
 ]

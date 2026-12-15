@@ -82,7 +82,7 @@ from stormlog.infer.server_clock import client_clock_domain
 from stormlog.infer.vllm_telemetry import VllmScrapeRecord
 
 from .capture import capture_window
-from .catalog import CAPTURE, NEIGHBOR, OUTAGE, PULSE
+from .catalog import CAPTURE, NEIGHBOR, OUTAGE, PULSE, TP_TYPES, TRANSFER
 from .fake_engine.process import _environment
 from .neighbor import Neighbor
 from .outages import OUTAGES, OutageCollector
@@ -92,6 +92,7 @@ from .pulser import ContinuedByOther, Pulser, Target, handle_termination
 from .reference import ReferenceChannel
 from .run_dir import RunDirectory
 from .short import ShortPredicate
+from .transfer import peer_traffic, worker_pids
 from .victim import read_marker
 
 MARKER_TIMEOUT_SECONDS = 120.0
@@ -352,6 +353,8 @@ class InjectionRun:
         (directory.truth / "plan.json").write_text(
             json.dumps(self.plan.to_record(), indent=2, sort_keys=True)
         )
+        if any(e.type in TP_TYPES for e in self.plan.episodes):
+            worker_pids(self.server.targets)
         if any(e.row.method == OUTAGE for e in self.plan.episodes):
             reserved = (
                 "--otlp-endpoint",
@@ -561,6 +564,24 @@ class InjectionRun:
         self, index: int, episode: EpisodePlan
     ) -> tuple[Actions, bool, dict[str, Any]]:
         method = episode.row.method
+        if episode.type in TP_TYPES:
+            workers = worker_pids(self.server.targets)
+            if method == TRANSFER:
+                traffic = peer_traffic(
+                    episode.dose["devices"], self.plan.timeline.episode
+                )
+                return (
+                    Actions(transfer_started_ns=traffic["start_ns"]),
+                    True,
+                    {
+                        "method": TRANSFER,
+                        "workers": workers,
+                        "traffic": traffic,
+                        "dose": dict(episode.dose),
+                    },
+                )
+            actions, ok, injected = self._pulse(episode)
+            return actions, ok, {**injected, "workers": workers}
         if method == OUTAGE:
             assert self.collector is not None
             try:
@@ -857,6 +878,8 @@ class InjectionRun:
             realized=attempt.realized,
             recovered=attempt.decision == START,
         )
+        if row.id in ("F5", "F6"):
+            attempt.injected["recovered"] = attempt.decision == START
         labelled = [f"{e.kind}@{e.component}" for e in row.expects]
         validity = Validity(
             actuation=_actuation(attempt),
@@ -1209,6 +1232,7 @@ def _exited(
 def _action_onset(actions: Actions, started: int) -> int:
     for value in (
         actions.first_stop_confirmed_ns,
+        actions.transfer_started_ns,
         actions.first_send_ns,
         actions.stop_requested_ns,
     ):

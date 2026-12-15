@@ -42,9 +42,7 @@ def test_t2_names_no_mixed_prefill() -> None:
     assert "mixed_prefill_interference" not in kinds
 
 
-def test_types_this_harness_does_not_run_are_named() -> None:
-    with pytest.raises(ValueError, match="not run by this harness yet"):
-        episode_type("F5")
+def test_unknown_episode_types_are_rejected() -> None:
     with pytest.raises(ValueError, match="unknown episode type"):
         episode_type("S-T1")
     with pytest.raises(ValueError, match="unknown episode type"):
@@ -188,19 +186,19 @@ def test_a_plan_may_lower_the_queue_minimums_as_counts() -> None:
 def test_every_bad_episode_is_listed_beside_the_dose_problems() -> None:
     problems = _problems(
         _plan(
-            {"type": "F5"},
+            {"type": "F5", "dose": {"rank": 2}},
             {"type": "X4"},
             {"type": "F9"},
             {"type": "F4a", "dose": {"pulse_ms": 3000}},
         )
     )
     assert [problem.split(":")[0] for problem in problems] == [
-        "episodes[0]",
+        "episodes[0] (F5)",
         "episodes[1]",
         "episodes[2]",
         "episodes[3] (F4a)",
     ]
-    assert "not run by this harness yet" in problems[0]
+    assert "rank must be" in problems[0]
     assert "unknown episode type" in problems[2]
 
 

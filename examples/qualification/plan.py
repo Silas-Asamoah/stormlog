@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from stormlog.infer.qualify.recovery import SECOND, Thresholds, base_type
 
-from .catalog import CAPTURE, NEIGHBOR, PULSE, EpisodeType, episode_type
+from .catalog import CAPTURE, NEIGHBOR, PULSE, TRANSFER, EpisodeType, episode_type
 from .neighbor import NeighborShape
 from .pulser import PulseRefused, check_schedule
 
@@ -78,7 +78,15 @@ class EpisodePlan:
 
     @property
     def row(self) -> EpisodeType:
-        return episode_type(self.type)
+        row = episode_type(self.type)
+        if self.type in ("F5", "R0"):
+            rank = self.dose.get("rank", 1)
+            return replace(
+                row,
+                pulse_role=f"worker_tp{rank}",
+                expects=tuple(replace(e, rank=rank) for e in row.expects),
+            )
+        return row
 
     def duration(self, timeline: Timeline) -> float:
         if self.type.startswith("S-"):
@@ -403,6 +411,21 @@ def _episode(entry: Mapping[str, Any]) -> EpisodePlan:
 def _dose_problems(index: int, episode: EpisodePlan) -> list[str]:
     where = f"episodes[{index}] ({episode.type})"
     method = episode.row.method
+    if episode.type in ("F5", "R0"):
+        rank = episode.dose.get("rank")
+        if type(rank) is not int or rank not in (0, 1):
+            return [f"{where}: rank must be 0 or 1"]
+    if method == TRANSFER:
+        devices = episode.dose.get("devices")
+        if (
+            not isinstance(devices, list)
+            or len(devices) != 2
+            or not all(type(d) is int and d >= 0 for d in devices)
+            or devices[0] == devices[1]
+        ):
+            return [
+                f"{where}: specify two distinct CUDA device indices in dose.devices"
+            ]
     short = episode.type.startswith("S-")
     if short and not _fits(episode.dose.get("seconds"), _POSITIVE):
         return [f"{where}: short dose needs positive seconds"]
