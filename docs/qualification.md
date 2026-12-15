@@ -720,7 +720,8 @@ pulse scheduling. Requests can still drain after it ends.
 
 From actuation through recovery, the reference scrapes feed the watcher's
 `SignalExceeds` predicate over `thresholds.window` seconds, using the baseline
-hit ratio for prefix loss. `injected.predicate.samples` records the decisions.
+hit ratio for prefix loss. Even a one-tick signal window needs a separate
+earlier scrape. `injected.predicate.samples` records the decisions.
 `times.predicate_duration_ns` is the longest span between consecutive
 violating observations. Missing observations break a streak. A single
 violation or only clear samples gives zero. With no usable window the

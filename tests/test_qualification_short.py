@@ -7,6 +7,7 @@ import pytest
 from examples.qualification.plan import FORMAT, Plan, PlanError, parse_plan
 from examples.qualification.short import ShortPredicate
 from stormlog.infer.qualify.recovery import SECOND, Baseline, Signals
+from stormlog.infer.watch.triggers import DATA_GAP, VIOLATING
 from tests.vllm_scrape_helpers import exposition, scrape
 
 
@@ -35,6 +36,32 @@ def test_short_dose_survives_round_trip() -> None:
 def test_short_dose_is_strictly_shorter(seconds: object) -> None:
     with pytest.raises(PlanError, match="short dose"):
         _short(seconds)
+
+
+def test_one_tick_windows_use_the_previous_scrape() -> None:
+    baseline = Baseline.measure(Signals(in_flight=None), 0, SECOND)
+    pred = ShortPredicate("queue_saturation", baseline, SECOND, SECOND)
+    busy = exposition(gauges={"vllm:num_requests_waiting": 100})
+    pred.observe(scrape(busy, 0))
+    assert pred.samples[-1]["state"] == DATA_GAP
+    assert pred.longest is None
+    for i in range(1, 10):
+        pred.observe(scrape(busy, i))
+        assert pred.samples[-1]["state"] == VIOLATING
+    assert pred.longest == 8 * SECOND
+
+
+def test_one_tick_windows_do_not_bridge_a_missing_scrape() -> None:
+    baseline = Baseline.measure(Signals(in_flight=None), 0, SECOND)
+    pred = ShortPredicate("queue_saturation", baseline, SECOND, SECOND)
+    busy = exposition(gauges={"vllm:num_requests_waiting": 100})
+    pred.observe(scrape(busy, 0), warmup=True)
+    pred.observe(scrape(busy, 1))
+    assert pred.samples[-1]["state"] == VIOLATING
+    pred.observe(scrape(None, 2))
+    assert pred.samples[-1]["state"] == DATA_GAP
+    pred.observe(scrape(busy, 3))
+    assert pred.longest == 0
 
 
 def test_watch_duration_breaks_on_missing_samples() -> None:

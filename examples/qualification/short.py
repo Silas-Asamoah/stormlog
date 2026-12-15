@@ -44,7 +44,11 @@ class ShortPredicate:
         if warmup:
             return
         window = select_window(
-            list(self.history), at_ns=at, window_ns=self.window_ns, tick_ns=self.tick_ns
+            list(self.history),
+            at_ns=at,
+            window_ns=self.window_ns,
+            tick_ns=self.tick_ns,
+            require_interval=True,
         )
         reasons: tuple[str, ...]
         if window.reason:
