@@ -24,6 +24,7 @@ class OutageCollector(FakeCollector):
         self._active: str | None = None
         self._affected = 0
         self._delayed = 0
+        self._drained_ns: int | None = None
         self._recovered: int | None = None
         self._first: int | None = None
 
@@ -31,6 +32,7 @@ class OutageCollector(FakeCollector):
         with self._state:
             self._active = fault
             self._first = self._recovered = None
+            self._drained_ns = None
             self._affected = 0
 
     def restore(self) -> None:
@@ -65,11 +67,16 @@ class OutageCollector(FakeCollector):
         finally:
             with self._state:
                 self._delayed -= 1
+                if not self._delayed:
+                    self._drained_ns = time.time_ns()
 
     def timing(self, start: int, end: int) -> Timing:
         with self._state:
+            # Restoring the endpoint only affects new batches. An X3 reply
+            # can still keep the exporter waiting past the action's end.
+            effect_end = None if self._delayed else max(end, self._drained_ns or end)
             return Timing(
-                self._first or start, "collector_outage", end, self._recovered
+                self._first or start, "collector_outage", effect_end, self._recovered
             )
 
     def evidence(self) -> dict[str, Any]:
@@ -77,6 +84,7 @@ class OutageCollector(FakeCollector):
             return {
                 "affected_exports": self._affected,
                 "first_export_ns": self._first,
+                "last_delay_end_ns": self._drained_ns,
                 "healthy_export_ns": self._recovered,
                 **self.counts(),
             }

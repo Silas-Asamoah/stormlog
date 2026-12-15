@@ -783,7 +783,9 @@ arguments. Each fault lasts `timeline.episode` seconds.
 | X2 | Return HTTP 503 without storing the batch. |
 | X3 | Store the batch, then delay its reply for 8 seconds, past the 5-second attempt deadline. |
 
-An outage counts only when an export actually encounters it. Recovery needs
+An outage counts only when an export actually encounters it. For X3 the
+effect lasts until both the outage window and the last delayed reply's wait
+have ended. The action end still records when new delays stopped. Recovery needs
 a fresh successful export after any delayed replies have drained. Compare
 the victim's `export.otlp` summary with `truth/reference/collector.jsonl`.
 The episode records the number of affected exports and cumulative counts of

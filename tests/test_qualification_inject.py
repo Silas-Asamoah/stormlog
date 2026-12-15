@@ -2577,10 +2577,24 @@ def test_collector_outages_require_exports_and_recovery(tmp_path: Path) -> None:
     ]
     categories = export["metadata"]["summary"]["categories"]
     assert {"reset_after_send", "throttled", "timeout_after_send"} <= categories.keys()
+    slow = episodes[-1]
+    times = slow.times
+    assert times.action_end_ns is not None and times.effect_end_ns is not None
+    assert times.recovery_held_at_ns is not None
+    assert times.effect_end_ns == slow.injected["last_delay_end_ns"]
+    assert times.action_end_ns < times.effect_end_ns <= times.recovery_held_at_ns
+    transitions = export["metadata"]["summary"]["destination"]["transitions"]
+    assert any(
+        t["reason"] == "timeout_after_send"
+        and times.action_end_ns < t["at_ns"] <= times.effect_end_ns
+        for t in transitions
+    )
     for ep in episodes:
         assert ep.status == "valid", ep
         assert ep.injected["affected_exports"] > 0
         assert ep.times.effect_onset_ns == ep.injected["first_export_ns"]
+        if ep.episode_type != "X3":
+            assert ep.times.effect_end_ns == ep.times.action_end_ns
         assert ep.times.recovery_held_at_ns == ep.injected["healthy_export_ns"]
         assert ep.times.recovery_held_at_ns is not None
 
