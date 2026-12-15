@@ -762,12 +762,21 @@ python -m examples.qualification.tp_evidence --run "$RUN" \
 ```
 
 The original checksummed run stays unchanged. F5 and F6 start as
-`not_realized` even after a successful injection. The trace check compares
-median durations of identically named NCCL kernels on the same worker
-against its baseline. For F5 the peer's kernels must overlap the confirmed
-stops and slow by the specified factor. For F6 the same collective must
-slow on both workers during peer traffic. The output includes the trace
-digest and ratios. Missing or unmatched evidence cannot confirm a fault.
+`not_realized` even after a successful injection. The trace check pairs
+identically named NCCL kernels that overlap in time, one per worker.
+It excludes ambiguous groups with more than two overlapping launches.
+Each worker's baseline is its median duration across matched pairs of
+that name. A kernel name confirms the fault only if **more than half**
+of its matched pairs during the fault meet the corresponding rule.
+
+- **F5** requires the peer to start earlier, wait across at least part of
+  the confirmed stop and slow by the specified factor. The pulsed rank
+  must stay below that factor. It may join the peer after the pulse ends.
+- **F6** requires both workers to slow by the factor in the same pair.
+  Their shared execution interval must overlap the peer traffic.
+
+The output includes the trace digest, pair counts and median ratios in
+rank order. Missing or unmatched evidence cannot confirm a fault.
 The command exits 4 if no F5 or F6 ran or any such fault remains invalid.
 These are exploratory checks. They do not establish diagnosis support or
 a calibrated production threshold.

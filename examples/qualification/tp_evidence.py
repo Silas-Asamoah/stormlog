@@ -10,7 +10,7 @@ import sys
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from stormlog.infer.qualify.ground_truth import (
     NOT_REALIZED,
@@ -27,63 +27,122 @@ from stormlog.infer.trace_nsys import load_nsys_sqlite
 
 from .run_dir import verify
 
-
-def _overlap(event: GpuEvent, windows: Sequence[tuple[int, int]]) -> bool:
-    return any(event.start_ns < end and start < event.end_ns for start, end in windows)
+Pair = tuple[GpuEvent, GpuEvent]
 
 
-def _ratios(
-    events: Sequence[GpuEvent],
-    pid: int,
-    baseline: Interval,
-    windows: Sequence[tuple[int, int]],
-) -> dict[str, float]:
-    """Compare only like-named collective kernels on the same worker."""
-    before: dict[str, list[int]] = defaultdict(list)
-    during: dict[str, list[int]] = defaultdict(list)
-    for event in events:
-        if (
-            event.pid != pid
-            or event.kind != "gpu_kernel"
-            or "nccl" not in event.name.lower()
-        ):
-            continue
-        duration = event.end_ns - event.start_ns
-        if duration <= 0:
-            continue
-        if baseline.start_ns <= event.start_ns and event.end_ns <= baseline.end_ns:
-            before[event.name].append(duration)
-        elif _overlap(event, windows):
-            during[event.name].append(duration)
-    return {
-        name: statistics.median(values) / statistics.median(before[name])
-        for name, values in during.items()
-        if before[name]
-    }
+def _pairs(events: list[GpuEvent], rank_zero_pid: int) -> Iterator[Pair]:
+    """Pair only unambiguous overlaps of the same kernel, in rank order.
+
+    More than two connected intervals can mean concurrent collectives on
+    different streams. Without a cross-process ID we cannot pair them.
+    """
+    ordered = sorted(events, key=lambda e: e.start_ns)
+    index = 0
+    while index < len(ordered):
+        first = index
+        end = ordered[first].end_ns
+        index += 1
+        while index < len(ordered) and ordered[index].start_ns < end:
+            end = max(end, ordered[index].end_ns)
+            index += 1
+        if index - first == 2:
+            a, b = ordered[first:index]
+            if a.pid != b.pid:
+                yield (a, b) if a.pid == rank_zero_pid else (b, a)
+
+
+def _during(pair: Pair, episode: Injection) -> bool:
+    info = episode.injected
+    if episode.episode_type == "F6":
+        # Both workers must be in the collective during the copy window.
+        traffic = info["traffic"]
+        return max(e.start_ns for e in pair) < int(traffic["end_ns"]) and min(
+            e.end_ns for e in pair
+        ) > int(traffic["start_ns"])
+    rank = episode.expects[0].rank
+    if rank not in (0, 1):
+        raise ValueError("the pulse needs an origin rank")
+    # The origin can join the waiting peer just after SIGCONT.
+    peer = pair[1 - rank]
+    return any(
+        peer.start_ns < p["continue_sent_ns"] and p["stopped_ns"] < peer.end_ns
+        for p in info["pulses"]
+    )
+
+
+def _matches(
+    pair: Pair, ratios: tuple[float, float], episode: Injection, factor: float
+) -> bool:
+    if episode.episode_type == "F6":
+        return min(ratios) >= factor
+    rank = episode.expects[0].rank
+    assert rank in (0, 1)
+    peer, origin = pair[1 - rank], pair[rank]
+    # The peer waited during the pulse and only the peer slowed down.
+    return (
+        ratios[rank] < factor <= ratios[1 - rank]
+        and peer.start_ns < origin.start_ns
+        and any(
+            peer.start_ns < p["continue_sent_ns"] and p["stopped_ns"] < origin.start_ns
+            for p in episode.injected["pulses"]
+        )
+    )
+
+
+def _duration(event: GpuEvent) -> int:
+    return event.end_ns - event.start_ns
 
 
 def _evidence(
     episode: Injection, baseline: Interval, events: Sequence[GpuEvent], factor: float
 ) -> Check:
-    info = episode.injected
-    if episode.episode_type == "F5":
-        rank = episode.expects[0].rank
-        if rank not in (0, 1):
-            raise ValueError("the pulse needs an origin rank")
-        windows = [(p["stopped_ns"], p["continue_sent_ns"]) for p in info["pulses"]]
-        ratios = _ratios(events, info["workers"][1 - rank], baseline, windows)
-        return Check(
-            "nccl_wait_asymmetry",
-            any(r >= factor for r in ratios.values()),
-            ratios,
-            incomplete=not ratios,
+    workers = episode.injected["workers"]
+    kernels: dict[str, list[GpuEvent]] = defaultdict(list)
+    for event in events:
+        if (
+            event.pid in workers
+            and event.kind == "gpu_kernel"
+            and "nccl" in event.name.lower()
+            and _duration(event) > 0
+        ):
+            kernels[event.name].append(event)
+
+    evidence = {}
+    passed = False
+    for name, group in kernels.items():
+        before, during = [], []
+        for pair in _pairs(group, workers[0]):
+            if all(
+                baseline.start_ns <= e.start_ns and e.end_ns <= baseline.end_ns
+                for e in pair
+            ):
+                before.append(pair)
+            elif _during(pair, episode):
+                during.append(pair)
+        if not before or not during:
+            continue
+        left = statistics.median(_duration(p[0]) for p in before)
+        right = statistics.median(_duration(p[1]) for p in before)
+        ratios = [(_duration(a) / left, _duration(b) / right) for a, b in during]
+        matches = sum(
+            _matches(pair, ratio, episode, factor)
+            for pair, ratio in zip(during, ratios)
         )
-    traffic = info["traffic"]
-    windows = [(traffic["start_ns"], traffic["end_ns"])]
-    left, right = [_ratios(events, pid, baseline, windows) for pid in info["workers"]]
-    common = left.keys() & right.keys()
-    slowed = any(min(left[k], right[k]) >= factor for k in common)
-    return Check("both_ranks_slowed", slowed, [left, right], incomplete=not common)
+        # A tie is inconclusive. Separate per-rank medians can hide
+        # alternating slowdowns where no single pair meets the criterion.
+        if 2 * matches > len(during):
+            passed = True
+        evidence[name] = {
+            "baseline_pairs": len(before),
+            "pairs": len(during),
+            "matching_pairs": matches,
+            "median_ratios": [statistics.median(r[i] for r in ratios) for i in (0, 1)],
+        }
+
+    check = (
+        "nccl_wait_asymmetry" if episode.episode_type == "F5" else "both_ranks_slowed"
+    )
+    return Check(check, passed, evidence, incomplete=not evidence)
 
 
 def reconcile(
