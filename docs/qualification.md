@@ -727,6 +727,50 @@ violation or only clear samples gives zero. With no usable window the
 duration is null, including host stalls that need hook data. This measurement
 does not determine whether the reference channel confirmed the fault.
 
+**Two-worker experiments.** Use a vLLM server with tensor parallelism set
+to two. Supply `--api-server-pid` or name both workers with
+`--target worker_tp0=PID0 --target worker_tp1=PID1`. The two live processes
+must be distinct. Example plan entries follow.
+
+```json
+[
+  {"type":"R0","dose":{"rank":1}},
+  {"type":"F5","dose":{"rank":1,"pulse_ms":100,"period_ms":2000}},
+  {"type":"F6","dose":{"devices":[0,1]}}
+]
+```
+
+R0 applies a 5 ms control pulse by default. F5 pulses the selected worker
+and labels that rank as the origin of the delay. F6 creates contention by
+copying 8 MiB buffers back and forth in a separate PyTorch process for
+`timeline.episode` seconds. Set `devices` to the two CUDA indices visible to
+the injector that correspond to the server's GPUs. Both directions must
+support peer access. The harness records the worker PIDs, completed bytes
+and copy interval. A failed copy cannot count as a realized fault.
+
+Record the server and both workers in Nsight Systems with CUDA tracing
+enabled. Include baseline and fault windows in the same capture. After the
+run, export the trace as SQLite and write a separate set of injection
+records for scoring. Choose the slowdown factor before running the
+experiment. The factor of 2 below is illustrative.
+
+```bash
+nsys export --type sqlite -o server.sqlite server.nsys-rep
+python -m examples.qualification.tp_evidence --run "$RUN" \
+  --nsys server.sqlite --factor 2 > tp-injections.jsonl
+```
+
+The original checksummed run stays unchanged. F5 and F6 start as
+`not_realized` even after a successful injection. The trace check compares
+median durations of identically named NCCL kernels on the same worker
+against its baseline. For F5 the peer's kernels must overlap the confirmed
+stops and slow by the specified factor. For F6 the same collective must
+slow on both workers during peer traffic. The output includes the trace
+digest and ratios. Missing or unmatched evidence cannot confirm a fault.
+The command exits 4 if no F5 or F6 ran or any such fault remains invalid.
+These are exploratory checks. They do not establish diagnosis support or
+a calibrated production threshold.
+
 **Collector outages.** Add `{"type":"X1"}`, `{"type":"X2"}` or `{"type":"X3"}`
 to a plan. The harness starts a private loopback OTLP collector for the
 whole run and sets the victim's endpoint and one-second probe interval.
@@ -831,7 +875,8 @@ One run goes:
    recovery has held, at least the minimum after its action, and its own
    clean time (30 s by default) after the previous effect ended. Then it is
    actuated by neighbor traffic, pulses (one each period from the episode's
-   start, as many as end within it), a profiler window or nothing, and its
+   start, as many as end within it), a profiler window, a collector outage,
+   peer copies or an idle control, and its
    recovery is watched live. A recovery timeout skips the remaining
    episodes; they are published as `not_actuated`.
 5. **Final recovery.** The victim is stopped with its `--stop-file`: its
@@ -980,9 +1025,8 @@ forger:** they have no key, so whoever rewrites a file, `SHA256SUMS`, its
 count line and the sidecar together passes `verify`. Trust in a run rests
 on where it is kept, not on the sums.
 
-**The victim's outcomes** for impact are a stand-in for #213's
-`evaluate_request` on the client criteria, used until #213 lands, and the
-rule is the same:
+**The victim's outcomes** use the shared `evaluate_request` function with
+the plan's client TTFT and end-to-end limits.
 - **Violation:** a request that did not succeed (timed out, rejected, in
   error, never sent, or cancelled), or a successful one with a criterion
   above its limit.

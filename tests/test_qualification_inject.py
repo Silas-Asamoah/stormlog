@@ -2583,3 +2583,34 @@ def test_collector_outages_require_exports_and_recovery(tmp_path: Path) -> None:
         assert ep.times.effect_onset_ns == ep.injected["first_export_ns"]
         assert ep.times.recovery_held_at_ns == ep.injected["healthy_export_ns"]
         assert ep.times.recovery_held_at_ns is not None
+
+
+def test_worker_pulse_without_trace_is_not_a_confirmed_fault(tmp_path: Path) -> None:
+    plan = _short_plan(tmp_path / "plan.json", {"type": "F5", "dose": {"rank": 0}})
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        peer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            assert (
+                _inject(
+                    server,
+                    tmp_path,
+                    plan,
+                    "--target",
+                    f"worker_tp0={server.pid}",
+                    "--target",
+                    f"worker_tp1={peer.pid}",
+                )
+                == 0
+            )
+        finally:
+            peer.terminate()
+            peer.wait()
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    (fault,) = load_injections(run / "truth" / "injections.jsonl")
+    assert fault.status == "not_realized"
+    assert fault.expects[0].rank == 0
+    assert fault.injected["workers"] == [server.pid, peer.pid]
+    assert fault.injected["pulses"]
+    assert fault.validity.actuation == "ok"
