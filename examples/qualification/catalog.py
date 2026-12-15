@@ -5,14 +5,12 @@ findings are neutral (``secondary`` through one of #218's edges, and
 ``allows``), and its cause class. Its method is how the harness injects it:
 neighbor traffic, pulses to a role's process, a profiler window, or nothing.
 
-This harness covers the single-GPU offline types. The short twins (S-x),
-the TP=2 types (F5, R0, F6) and the outages (X1–X3) need #219's predicates, a
-second GPU and #220's tools; plans that name them are refused for now.
+Short twins inherit the fault label and use a shorter actuation window.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from stormlog.infer.qualify.ground_truth import Expectation, Neutral
@@ -34,7 +32,7 @@ CAPTURE = "capture"
 NOTHING = "none"
 
 # Reserved for campaigns this harness doesn't run yet.
-NOT_YET = ("S-", "F5", "R0", "F6", "X1", "X2", "X3")
+NOT_YET = ("F5", "R0", "F6", "X1", "X2", "X3")
 
 
 @dataclass(frozen=True)
@@ -163,6 +161,10 @@ CATALOG: dict[str, EpisodeType] = {
         EpisodeType("N", "none", NOTHING),
     )
 }
+
+
+for _fault_id in ("F1", "F2", "F3", "F4a", "F4b"):
+    CATALOG[f"S-{_fault_id}"] = replace(CATALOG[_fault_id], id=f"S-{_fault_id}")
 
 
 def episode_type(name: str) -> EpisodeType:

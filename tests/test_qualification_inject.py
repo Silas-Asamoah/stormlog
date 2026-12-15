@@ -2535,3 +2535,23 @@ def test_the_victim_clock_comes_from_its_artifact_identity(tmp_path: Path) -> No
     records = _complete_records(path)
     assert [r["event_type"] for r in records] == ["infer.artifact"]
     assert _victim_clock(records) == "host-a/boot-1/unix_epoch_ns"
+
+
+def test_short_pulse_records_only_watcher_evidence(tmp_path: Path) -> None:
+    plan = _short_plan(
+        tmp_path / "plan.json",
+        {"type": "S-F4a", "dose": {"seconds": 0.3, "period_ms": 400}},
+    )
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        assert (
+            _inject(server, tmp_path, plan, "--target", f"engine_core={server.pid}")
+            == 0
+        )
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    (fault,) = load_injections(run / "truth" / "injections.jsonl")
+    assert len(fault.injected["pulses"]) == 1
+    assert fault.injected["predicate"]["kind"] == "host_stall"
+    assert fault.injected["predicate"]["samples"]
+    assert fault.times.predicate_duration_ns is None

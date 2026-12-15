@@ -710,9 +710,22 @@ inside the stop call while its step loop waits, so the stop's interval, plus
 T2 names no mixed prefill. It isn't secondary, because no #218 edge leads
 from a workload change to it. It isn't allowed either: an info
 workload-change finding is never a false claim, so allowing the kind would
-only mask a real mixed-prefill fault. The short twins (S-x), the TP=2 types
-(F5, R0, F6) and the outages (X1–X3) are refused for now: they need #219's
-predicates, a second GPU and #220's tools.
+only mask a real mixed-prefill fault.
+
+**Short faults.** `S-F1`, `S-F2`, `S-F3`, `S-F4a` and `S-F4b` use the parent
+fault's dose and recovery rules. Add a positive `dose.seconds` shorter than
+`timeline.episode`, e.g. `{"type":"S-F2","dose":{"seconds":3}}`. A pulse must
+fit in that interval. The requested duration limits traffic generation or
+pulse scheduling. Requests can still drain after it ends.
+
+From actuation through recovery, the reference scrapes feed the watcher's
+`SignalExceeds` predicate over `thresholds.window` seconds, using the baseline
+hit ratio for prefix loss. `injected.predicate.samples` records the decisions.
+`times.predicate_duration_ns` is the longest span between consecutive
+violating observations. Missing observations break a streak. A single
+violation or only clear samples gives zero. With no usable window the
+duration is null, including host stalls that need hook data. This measurement
+does not determine whether the reference channel confirmed the fault.
 
 A plan, `stormlog.qualify.plan/1`, holds:
 - the profile and a seed;

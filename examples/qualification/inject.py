@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -77,6 +78,7 @@ from stormlog.infer.qualify.recovery import (
     recovery_blocked,
 )
 from stormlog.infer.server_clock import client_clock_domain
+from stormlog.infer.vllm_telemetry import VllmScrapeRecord
 
 from .capture import capture_window
 from .catalog import CAPTURE, NEIGHBOR, PULSE
@@ -87,6 +89,7 @@ from .plan import POLL_SECONDS, EpisodePlan, Plan
 from .pulser import ContinuedByOther, Pulser, Target, handle_termination
 from .reference import ReferenceChannel
 from .run_dir import RunDirectory
+from .short import ShortPredicate
 from .victim import read_marker
 
 MARKER_TIMEOUT_SECONDS = 120.0
@@ -266,6 +269,10 @@ class InjectionRun:
         # How late a step's record may reach the channel: at least a poll
         # period, until the baseline measures it.
         self._record_lag_ns = int(poll_seconds * SECOND)
+        self._recent: deque[VllmScrapeRecord] = deque(
+            maxlen=self.thresholds.window_ns // max(1, self._record_lag_ns) + 2
+        )
+        self._predicate: ShortPredicate | None = None
 
     # ------------------------------------------------------------ the run
 
@@ -425,6 +432,18 @@ class InjectionRun:
     ) -> _Attempt:
         # An episode starts only once its clean time has passed (alignment).
         self._sleep_until(clean_since + int(self.plan.timeline.min_clean * SECOND))
+        predicate = None
+        if episode.type.startswith("S-"):
+            predicate = ShortPredicate(
+                episode.row.expects[0].kind,
+                baseline,
+                self.thresholds.window_ns,
+                int(self.poll_seconds * SECOND),
+            )
+            with self._lock:
+                for record in self._recent:
+                    predicate.observe(record, warmup=True)
+                self._predicate = predicate
         started, started_mono = self.clock(), time.monotonic_ns()
         self._pulser = None
         try:
@@ -452,6 +471,10 @@ class InjectionRun:
         onset = _action_onset(actions, started)
         decision, timing = self._recover(episode, baseline, actions, onset, ended)
         injected = {**injected, "recovery_lateness_ns": _lateness(timing, ended)}
+        if predicate is not None:
+            with self._lock:
+                self._predicate = None
+            injected["predicate"] = predicate.record()
         if episode.row.method == PULSE:
             self._mark_landings(injected)
         context = Context(
@@ -518,7 +541,7 @@ class InjectionRun:
             shape=episode.neighbor_shape(),
             endpoint=self.server.endpoint,
             model=self.server.model,
-            duration_seconds=self.plan.timeline.episode,
+            duration_seconds=episode.duration(self.plan.timeline),
             output=self.directory.truth / f"neighbor-{index}.jsonl",
             seed=self.plan.seed + index,
         )
@@ -555,7 +578,7 @@ class InjectionRun:
         pulse_s, period_s = pulse_ms / 1000, period_ms / 1000
         # Every pulse that ends within the episode, one each period from its
         # start; counted in ms, since in seconds 9.9 // 1.1 is 8.0.
-        episode_ms = self.plan.timeline.episode * 1000
+        episode_ms = episode.duration(self.plan.timeline) * 1000
         count = max(1, int((episode_ms - pulse_ms) // period_ms) + 1)
         with Pulser(target, max_pulse_seconds=pulse_s) as pulser:
             self._pulser = pulser  # kept for the record if interrupted
@@ -768,6 +791,9 @@ class InjectionRun:
             effect_basis=attempt.timing.basis,
             recovery_held_at_ns=attempt.timing.recovery_held_at_ns,
             priming_check=truth.priming_record(),
+            predicate_duration_ns=attempt.injected.get("predicate", {}).get(
+                "duration_ns"
+            ),
         )
         impact = _impact(attempt.timing, truth.slo, truth.records, truth.baseline)
         status = decide_status(
@@ -818,7 +844,7 @@ class InjectionRun:
     # ------------------------------------------------------------ helpers
 
     def _channel(self) -> ReferenceChannel:
-        return ReferenceChannel(
+        channel = ReferenceChannel(
             hook_root=self.server.hook_root,
             metrics_url=f"{self.server.base_url}/metrics",
             victim_prefix=victim_prefix(self.directory.label),
@@ -827,6 +853,15 @@ class InjectionRun:
             probes_dir=self.directory.probes,
             victim_artifact=self.directory.run / "victim.jsonl",
         )
+
+        if any(e.type.startswith("S-") for e in self.plan.episodes):
+            channel.observe = self._observe
+        return channel
+
+    def _observe(self, record: VllmScrapeRecord) -> None:
+        self._recent.append(record)
+        if self._predicate is not None:
+            self._predicate.observe(record)
 
     def _poll_loop(self) -> None:
         """Read the hook and scrape once a second. A poll that fails is

@@ -45,8 +45,8 @@ def test_t2_names_no_mixed_prefill() -> None:
 def test_types_this_harness_does_not_run_are_named() -> None:
     with pytest.raises(ValueError, match="not run by this harness yet"):
         episode_type("F5")
-    with pytest.raises(ValueError, match="not run by this harness yet"):
-        episode_type("S-F1")
+    with pytest.raises(ValueError, match="unknown episode type"):
+        episode_type("S-T1")
     with pytest.raises(ValueError, match="unknown episode type"):
         episode_type("F9")
 
