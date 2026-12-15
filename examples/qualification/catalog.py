@@ -26,13 +26,16 @@ from stormlog.infer.qualify.vocabulary import (
     QUEUE_SATURATION,
 )
 
+from .outages import OUTAGES
+
+OUTAGE = "collector_outage"
 NEIGHBOR = "neighbor"
 PULSE = "pulse"
 CAPTURE = "capture"
 NOTHING = "none"
 
 # Reserved for campaigns this harness doesn't run yet.
-NOT_YET = ("F5", "R0", "F6", "X1", "X2", "X3")
+NOT_YET = ("F5", "R0", "F6")
 
 
 @dataclass(frozen=True)
@@ -159,6 +162,7 @@ CATALOG: dict[str, EpisodeType] = {
         ),
         EpisodeType("P", "placebo", PULSE, pulse_role="sidecar", default_dose=_PULSE),
         EpisodeType("N", "none", NOTHING),
+        *(EpisodeType(name, "instrumentation", OUTAGE) for name in OUTAGES),
     )
 }
 
@@ -186,6 +190,7 @@ __all__ = [
     "CATALOG",
     "NEIGHBOR",
     "NOTHING",
+    "OUTAGE",
     "PULSE",
     "EpisodeType",
     "episode_type",

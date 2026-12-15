@@ -727,6 +727,25 @@ violation or only clear samples gives zero. With no usable window the
 duration is null, including host stalls that need hook data. This measurement
 does not determine whether the reference channel confirmed the fault.
 
+**Collector outages.** Add `{"type":"X1"}`, `{"type":"X2"}` or `{"type":"X3"}`
+to a plan. The harness starts a private loopback OTLP collector for the
+whole run and sets the victim's endpoint and one-second probe interval.
+Omit those flags, OTLP file destinations and headers from the victim
+arguments. Each fault lasts `timeline.episode` seconds.
+
+| Episode | What the collector does |
+| --- | --- |
+| X1 | Disconnect before storing the batch. This simulates a lost connection. A real collector restart is a [separate experiment](inference_export.md). |
+| X2 | Return HTTP 503 without storing the batch. |
+| X3 | Store the batch, then delay its reply for 8 seconds, past the 5-second attempt deadline. |
+
+An outage counts only when an export actually encounters it. Recovery needs
+a fresh successful export after any delayed replies have drained. Compare
+the victim's `export.otlp` summary with `truth/reference/collector.jsonl`.
+The episode records the number of affected exports and cumulative counts of
+raw and unique spans. These are instrumentation episodes, outside the
+false-positive population.
+
 A plan, `stormlog.qualify.plan/1`, holds:
 - the profile and a seed;
 - the binding (`vllm-0.30`);

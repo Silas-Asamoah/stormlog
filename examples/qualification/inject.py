@@ -61,6 +61,7 @@ from stormlog.infer.qualify.recovery import (
     WAIT,
     Actions,
     Baseline,
+    Check,
     Context,
     GapStats,
     Signals,
@@ -81,9 +82,10 @@ from stormlog.infer.server_clock import client_clock_domain
 from stormlog.infer.vllm_telemetry import VllmScrapeRecord
 
 from .capture import capture_window
-from .catalog import CAPTURE, NEIGHBOR, PULSE
+from .catalog import CAPTURE, NEIGHBOR, OUTAGE, PULSE
 from .fake_engine.process import _environment
 from .neighbor import Neighbor
+from .outages import OUTAGES, OutageCollector
 from .outcomes import Slo, count_outcomes
 from .plan import POLL_SECONDS, EpisodePlan, Plan
 from .pulser import ContinuedByOther, Pulser, Target, handle_termination
@@ -273,6 +275,7 @@ class InjectionRun:
             maxlen=self.thresholds.window_ns // max(1, self._record_lag_ns) + 2
         )
         self._predicate: ShortPredicate | None = None
+        self.collector: OutageCollector | None = None
 
     # ------------------------------------------------------------ the run
 
@@ -349,6 +352,27 @@ class InjectionRun:
         (directory.truth / "plan.json").write_text(
             json.dumps(self.plan.to_record(), indent=2, sort_keys=True)
         )
+        if any(e.row.method == OUTAGE for e in self.plan.episodes):
+            reserved = (
+                "--otlp-endpoint",
+                "--otlp-file",
+                "--otlp-header",
+                "--otlp-probe-interval",
+            )
+            if any(arg.split("=")[0] in reserved for arg in self.victim_arguments):
+                raise ValueError(
+                    "outage plans manage the victim's OTLP destination and probe interval"
+                )
+            self.collector = OutageCollector(directory.reference / "collector.jsonl")
+            self.collector.start()
+            self.victim_arguments.extend(
+                [
+                    "--otlp-endpoint",
+                    f"http://{self.collector.address}",
+                    "--otlp-probe-interval",
+                    "1",
+                ]
+            )
         self.channel = self._channel()
         _start_unsignalled(poller)
 
@@ -364,8 +388,12 @@ class InjectionRun:
         victim's drain short, and is returned to act on once the run is
         published, so it can't leave the run half written."""
         with held:
-            if victim is not None:
-                self._stop_victim(victim, held)
+            try:
+                if victim is not None:
+                    self._stop_victim(victim, held)
+            finally:
+                if self.collector is not None:
+                    self.collector.stop()
             if held.received and progress.failure is None:
                 # The victim's drain was cut short: its artifact isn't whole.
                 progress.failure = "interrupted"
@@ -480,7 +508,16 @@ class InjectionRun:
         context = Context(
             self._signals(), baseline, actions, onset, self.clock(), self.thresholds
         )
-        realized, checks = realization(episode.type, context, timing)
+        if episode.row.method == OUTAGE:
+            assert self.collector is not None
+            evidence = self.collector.evidence()
+            injected.update(evidence)
+            realized = evidence["affected_exports"] > 0
+            checks = [
+                Check("export_during_outage", realized, evidence["affected_exports"])
+            ]
+        else:
+            realized, checks = realization(episode.type, context, timing)
         blocked = recovery_blocked(episode.type, context) if decision == TIMEOUT else ()
         if blocked:
             # Not just a timeout: recovery could never hold (N0).
@@ -524,6 +561,14 @@ class InjectionRun:
         self, index: int, episode: EpisodePlan
     ) -> tuple[Actions, bool, dict[str, Any]]:
         method = episode.row.method
+        if method == OUTAGE:
+            assert self.collector is not None
+            try:
+                self.collector.begin(episode.type)
+                self._sleep_for(self.plan.timeline.episode)
+            finally:
+                self.collector.restore()
+            return Actions(), True, {"method": OUTAGE, "mode": OUTAGES[episode.type]}
         if method == NEIGHBOR:
             return self._neighbor(index, episode)
         if method == PULSE:
@@ -712,6 +757,9 @@ class InjectionRun:
         action_end: int,
         now: int,
     ) -> Timing:
+        if episode.row.method == OUTAGE:
+            assert self.collector is not None
+            return self.collector.timing(onset, action_end)
         context = Context(
             self._signals(), baseline, actions, onset, now, self.thresholds
         )
@@ -929,9 +977,16 @@ class InjectionRun:
             sys.executable, "-m", "examples.qualification.victim",
             "--probes", str(self.directory.probes), "--", *arguments,
         ]  # fmt: skip
+        environment = _environment()
+        if self.collector is not None:
+            for name in (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            ):
+                environment.pop(name, None)
         log = (self.directory.probes / "victim.log").open("wb")
         return subprocess.Popen(
-            command, env=_environment(), stdout=log, stderr=subprocess.STDOUT
+            command, env=environment, stdout=log, stderr=subprocess.STDOUT
         )
 
     @property

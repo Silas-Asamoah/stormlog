@@ -2555,3 +2555,31 @@ def test_short_pulse_records_only_watcher_evidence(tmp_path: Path) -> None:
     assert fault.injected["predicate"]["kind"] == "host_stall"
     assert fault.injected["predicate"]["samples"]
     assert fault.times.predicate_duration_ns is None
+
+
+def test_collector_outages_require_exports_and_recovery(tmp_path: Path) -> None:
+    plan = _short_plan(
+        tmp_path / "plan.json", {"type": "X1"}, {"type": "X2"}, {"type": "X3"}
+    )
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        assert _inject(server, tmp_path, plan) == 0
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    assert verify(run) == []
+    episodes = load_injections(run / "truth" / "injections.jsonl")
+    assert [ep.episode_type for ep in episodes] == ["X1", "X2", "X3"]
+    assert (run / "truth" / "reference" / "collector.jsonl").stat().st_size
+    (export,) = [
+        record
+        for record in _complete_records(run / "run" / "victim.jsonl")
+        if record.get("component") == "export.otlp"
+    ]
+    categories = export["metadata"]["summary"]["categories"]
+    assert {"reset_after_send", "throttled", "timeout_after_send"} <= categories.keys()
+    for ep in episodes:
+        assert ep.status == "valid", ep
+        assert ep.injected["affected_exports"] > 0
+        assert ep.times.effect_onset_ns == ep.injected["first_export_ns"]
+        assert ep.times.recovery_held_at_ns == ep.injected["healthy_export_ns"]
+        assert ep.times.recovery_held_at_ns is not None

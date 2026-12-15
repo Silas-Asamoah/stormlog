@@ -189,7 +189,7 @@ def test_every_bad_episode_is_listed_beside_the_dose_problems() -> None:
     problems = _problems(
         _plan(
             {"type": "F5"},
-            {"type": "X1"},
+            {"type": "X4"},
             {"type": "F9"},
             {"type": "F4a", "dose": {"pulse_ms": 3000}},
         )
