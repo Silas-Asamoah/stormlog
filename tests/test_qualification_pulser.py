@@ -141,6 +141,10 @@ def test_the_watchdog_continues_a_target_whose_harness_was_killed(
 
 TITLED = textwrap.dedent("""
     import subprocess, sys, time
+    import psutil
+    # The macOS framework launcher rewrites argv[0]. Launch the running
+    # interpreter binary directly so both generations keep their titles.
+    interpreter = psutil.Process().exe() if sys.platform == "darwin" else sys.executable
     # argv[1:]: titles of children to start, as "title" or "title/child-title".
     # A child's own sys.executable is '' on Linux once its argv[0] is a
     # title, so the grandchild's interpreter is this process's, written in.
@@ -148,10 +152,10 @@ TITLED = textwrap.dedent("""
         title, _, child = spec.partition("/")
         script = (
             "import subprocess, time\\n"
-            + (f"subprocess.Popen([{child!r}, '-c', 'import time; time.sleep(30)'], executable={sys.executable!r})\\n" if child else "")
+            + (f"subprocess.Popen([{child!r}, '-c', 'import time; time.sleep(30)'], executable={interpreter!r})\\n" if child else "")
             + "time.sleep(30)"
         )
-        subprocess.Popen([title, "-c", script], executable=sys.executable)
+        subprocess.Popen([title, "-c", script], executable=interpreter)
     print("ready", flush=True)
     time.sleep(30)
     """)
