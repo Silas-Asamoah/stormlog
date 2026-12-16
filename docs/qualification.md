@@ -775,8 +775,27 @@ of its matched pairs during the fault meet the corresponding rule.
 - **F6** requires both workers to slow by the factor in the same pair.
   Their shared execution interval must overlap the peer traffic.
 
-The output includes the trace digest, pair counts and median ratios in
-rank order. Missing or unmatched evidence cannot confirm a fault.
+The output includes the trace digest, pair counts, baseline median durations
+in nanoseconds and median ratios in rank order. The scorer reads only NCCL
+kernels from the SQLite export. Missing or unmatched evidence cannot confirm
+a fault.
+
+For F5, inspect each kernel's `pulses` in injection order. Each entry gives
+the confirmed stop duration and overlapping and matching pair counts.
+`matching_across_resume` counts matches where the stopped rank joined at
+or after the harness sent SIGCONT. `max_wait_overlap_ns` measures how much of the stop fell
+between the two kernel starts for the longest matching gap. It is zero
+when no pair matched. A stopped host can leave queued work on the GPU, so
+many short collectives can precede one long wait. A pair spanning multiple
+stops contributes once to the overall count. A valid R0 control records the
+same measurements under `injected.nccl_control` without changing its status.
+
+For F6, compare `matching_pairs / pairs` during copies with
+`baseline_matching_pairs / baseline_pairs`. Both fractions use the same
+per-rank baseline medians. `only_rank_slowed_pairs` counts pairs in which
+just rank 0 or just rank 1 reached the factor, in that order. These
+diagnostics leave the majority rule unchanged.
+
 The command exits 4 if no F5 or F6 ran or any such fault remains invalid.
 These are exploratory checks. They do not establish diagnosis support or
 a calibrated production threshold.

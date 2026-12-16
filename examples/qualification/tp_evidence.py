@@ -14,6 +14,7 @@ from typing import Iterator, Sequence
 
 from stormlog.infer.qualify.ground_truth import (
     NOT_REALIZED,
+    VALID,
     Injection,
     Interval,
     decide_status,
@@ -51,6 +52,17 @@ def _pairs(events: list[GpuEvent], rank_zero_pid: int) -> Iterator[Pair]:
                 yield (a, b) if a.pid == rank_zero_pid else (b, a)
 
 
+def _origin(episode: Injection) -> int:
+    rank = (
+        episode.injected["dose"]["rank"]
+        if episode.episode_type == "R0"
+        else episode.expects[0].rank
+    )
+    if type(rank) is not int or rank not in (0, 1):
+        raise ValueError("the pulse needs an origin rank")
+    return rank
+
+
 def _during(pair: Pair, episode: Injection) -> bool:
     info = episode.injected
     if episode.episode_type == "F6":
@@ -59,9 +71,7 @@ def _during(pair: Pair, episode: Injection) -> bool:
         return max(e.start_ns for e in pair) < int(traffic["end_ns"]) and min(
             e.end_ns for e in pair
         ) > int(traffic["start_ns"])
-    rank = episode.expects[0].rank
-    if rank not in (0, 1):
-        raise ValueError("the pulse needs an origin rank")
+    rank = _origin(episode)
     # The origin can join the waiting peer just after SIGCONT.
     peer = pair[1 - rank]
     return any(
@@ -70,23 +80,45 @@ def _during(pair: Pair, episode: Injection) -> bool:
     )
 
 
-def _matches(
-    pair: Pair, ratios: tuple[float, float], episode: Injection, factor: float
-) -> bool:
-    if episode.episode_type == "F6":
-        return min(ratios) >= factor
-    rank = episode.expects[0].rank
-    assert rank in (0, 1)
-    peer, origin = pair[1 - rank], pair[rank]
-    # The peer waited during the pulse and only the peer slowed down.
-    return (
-        ratios[rank] < factor <= ratios[1 - rank]
-        and peer.start_ns < origin.start_ns
-        and any(
-            peer.start_ns < p["continue_sent_ns"] and p["stopped_ns"] < origin.start_ns
-            for p in episode.injected["pulses"]
+def _pulse_evidence(
+    episode: Injection,
+    pairs: Sequence[Pair],
+    ratios: Sequence[tuple[float, float]],
+    factor: float,
+) -> tuple[int, list[dict[str, int]]]:
+    """Measure the part of each stop spanned by a qualifying start gap.
+
+    The GPU may still execute queued work after its host worker stops.
+    Only count time before the late rank enters the same collective.
+    """
+    rank = _origin(episode)
+    matched: set[int] = set()
+    rows = []
+    for pulse in episode.injected["pulses"]:
+        start, end = pulse["stopped_ns"], pulse["continue_sent_ns"]
+        overlaps = hits = across_resume = longest = 0
+        for index, (pair, ratio) in enumerate(zip(pairs, ratios)):
+            peer, origin = pair[1 - rank], pair[rank]
+            if peer.start_ns >= end or peer.end_ns <= start:
+                continue
+            overlaps += 1
+            gap = min(end, origin.start_ns) - max(start, peer.start_ns)
+            if gap > 0 and ratio[rank] < factor <= ratio[1 - rank]:
+                matched.add(index)  # A long wait can span more than one stop.
+                hits += 1
+                if origin.start_ns >= end:
+                    across_resume += 1
+                longest = max(longest, gap)
+        rows.append(
+            {
+                "stop_ns": end - start,
+                "pairs": overlaps,
+                "matching_pairs": hits,
+                "matching_across_resume": across_resume,
+                "max_wait_overlap_ns": longest,
+            }
         )
-    )
+    return len(matched), rows
 
 
 def _duration(event: GpuEvent) -> int:
@@ -124,23 +156,34 @@ def _evidence(
         left = statistics.median(_duration(p[0]) for p in before)
         right = statistics.median(_duration(p[1]) for p in before)
         ratios = [(_duration(a) / left, _duration(b) / right) for a, b in during]
-        matches = sum(
-            _matches(pair, ratio, episode, factor)
-            for pair, ratio in zip(during, ratios)
-        )
+        details: dict[str, object] = {}
+        if episode.episode_type == "F6":
+            matches = sum(min(r) >= factor for r in ratios)
+            details["baseline_matching_pairs"] = sum(
+                _duration(a) / left >= factor and _duration(b) / right >= factor
+                for a, b in before
+            )
+            details["only_rank_slowed_pairs"] = [
+                sum(r[i] >= factor for r in ratios) - matches for i in (0, 1)
+            ]
+        else:
+            matches, pulses = _pulse_evidence(episode, during, ratios, factor)
+            details["pulses"] = pulses
         # A tie is inconclusive. Separate per-rank medians can hide
         # alternating slowdowns where no single pair meets the criterion.
         if 2 * matches > len(during):
             passed = True
         evidence[name] = {
+            **details,
             "baseline_pairs": len(before),
+            "baseline_median_ns": [left, right],
             "pairs": len(during),
             "matching_pairs": matches,
             "median_ratios": [statistics.median(r[i] for r in ratios) for i in (0, 1)],
         }
 
     check = (
-        "nccl_wait_asymmetry" if episode.episode_type == "F5" else "both_ranks_slowed"
+        "both_ranks_slowed" if episode.episode_type == "F6" else "nccl_wait_asymmetry"
     )
     return Check(check, passed, evidence, incomplete=not evidence)
 
@@ -153,6 +196,20 @@ def reconcile(
     digest: str,
 ) -> Injection:
     """Only independent trace evidence can resolve the deferred check."""
+    if episode.episode_type == "R0" and episode.status == VALID:
+        # The control has no expected fault. Its observations never gate it.
+        if not {"workers", "dose", "pulses"} <= episode.injected.keys():
+            return episode
+        control = _evidence(episode, baseline, events, factor)
+        return replace(
+            episode,
+            injected={
+                **episode.injected,
+                "nsys_sha256": digest,
+                "slowdown_factor": factor,
+                "nccl_control": control.value,
+            },
+        )
     if episode.episode_type not in ("F5", "F6") or episode.status != NOT_REALIZED:
         return episode
     if (

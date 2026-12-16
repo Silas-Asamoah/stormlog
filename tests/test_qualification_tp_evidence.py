@@ -13,7 +13,7 @@ import pytest
 
 from examples.qualification.catalog import episode_type
 from examples.qualification.run_dir import RunDirectory, new_label, verify
-from examples.qualification.tp_evidence import assess, main
+from examples.qualification.tp_evidence import assess, main, reconcile
 from stormlog.infer.qualify.ground_truth import (
     Injection,
     Interval,
@@ -25,6 +25,7 @@ from stormlog.infer.qualify.ground_truth import (
     write_run,
 )
 from stormlog.infer.qualify.recovery import Check
+from stormlog.infer.trace_nsys import load_nsys_sqlite
 
 
 def _run(root: Path, kind: str, *, rank: int = 1) -> Path:
@@ -237,3 +238,105 @@ def test_unconfirmed_fault_exits_four(
     assert main() == 4
     evidence = json.loads(capsys.readouterr().out)
     assert evidence["status"] == "not_realized"
+
+
+def test_pulse_reports_queued_pairs_and_waits_without_changing_the_gate(
+    tmp_path: Path,
+) -> None:
+    run = _run(tmp_path, "F5")
+    trace = _trace(tmp_path, 30, 10, starts=(1080, 1100))
+    with closing(sqlite3.connect(trace)) as db:
+        # Two ordinary collectives still ran on both GPUs during the stop.
+        for start in (1010, 1040):
+            for pid in (101, 102):
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,0,1,1,?,1)",
+                    (start, start + 10, pid << 24),
+                )
+        db.commit()
+    (episode,) = assess(run, trace, 2)
+    assert episode.status == "not_realized"
+    evidence = episode.validity.checks[-1]["value"]["ncclAllReduce"]
+    assert evidence["baseline_median_ns"] == [10, 10]
+    assert evidence["pulses"] == [
+        {
+            "stop_ns": 100,
+            "pairs": 3,
+            "matching_pairs": 1,
+            "matching_across_resume": 1,
+            "max_wait_overlap_ns": 20,
+        }
+    ]
+
+
+def test_short_gap_during_stop_does_not_span_resume(tmp_path: Path) -> None:
+    run = _run(tmp_path, "F5")
+    trace = _trace(tmp_path, 30, 10, starts=(1010, 1030))
+    (episode,) = assess(run, trace, 2)
+    evidence = episode.validity.checks[-1]["value"]["ncclAllReduce"]
+    (pulse,) = evidence["pulses"]
+    assert pulse["matching_pairs"] == 1
+    assert pulse["matching_across_resume"] == 0
+    assert pulse["max_wait_overlap_ns"] == 20
+
+
+def test_one_pair_spanning_two_pulses_counts_once(tmp_path: Path) -> None:
+    run = _run(tmp_path, "F5")
+    (episode,) = load_injections(run / "truth" / "injections.jsonl")
+    episode.injected["pulses"].append({"stopped_ns": 2130, "continue_sent_ns": 2160})
+    events = load_nsys_sqlite(_trace(tmp_path, 200, 10, starts=(990, 1185))).gpu_events
+    result = reconcile(episode, Interval(1000, 1500), events, 2, "a" * 64)
+    evidence = result.validity.checks[-1]["value"]["ncclAllReduce"]
+    assert evidence["pairs"] == evidence["matching_pairs"] == 1
+    assert [row["max_wait_overlap_ns"] for row in evidence["pulses"]] == [100, 30]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_control_has_no_fault_expectation_or_status_change(
+    tmp_path: Path, rank: int
+) -> None:
+    run = _run(tmp_path, "F5")
+    (episode,) = load_injections(run / "truth" / "injections.jsonl")
+    control = replace(
+        episode,
+        episode_type="R0",
+        expects=(),
+        cause_class="placebo",
+        status="valid",
+        validity=Validity(),
+        injected={**episode.injected, "dose": {"rank": rank}},
+    )
+    trace = (
+        _trace(tmp_path, 10, 30, starts=(1100, 1080))
+        if rank == 0
+        else _trace(tmp_path, 30, 10, starts=(1080, 1100))
+    )
+    result = reconcile(
+        control, Interval(1000, 1500), load_nsys_sqlite(trace).gpu_events, 2, "a" * 64
+    )
+    assert result.validity == control.validity
+    assert result.status == "valid" and result.expects == ()
+    assert result.problems() == []
+    assert result.injected["nccl_control"]["ncclAllReduce"]["matching_pairs"] == 1
+    legacy = replace(control, injected={})
+    assert reconcile(legacy, Interval(1000, 1500), [], 2, "a" * 64) == legacy
+
+
+def test_transfer_compares_joint_slowdowns_to_background(tmp_path: Path) -> None:
+    run = _run(tmp_path, "F6")
+    trace = _trace(tmp_path, 30, 10)
+    with closing(sqlite3.connect(trace)) as db:
+        for start, duration in [(70, 10), (120, 30), (1060, 30)]:
+            for pid in (101, 102):
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,0,1,1,?,1)",
+                    (start, start + duration, pid << 24),
+                )
+        db.commit()
+    (episode,) = assess(run, trace, 2)
+    info = episode.validity.checks[-1]["value"]["ncclAllReduce"]
+    assert info["baseline_matching_pairs"] == 1
+    assert info["baseline_pairs"] == 3
+    assert info["only_rank_slowed_pairs"] == [1, 0]
+    assert info["matching_pairs"] == 1
+    assert episode.status == "not_realized"
