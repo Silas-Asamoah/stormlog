@@ -23,7 +23,7 @@ from stormlog.infer.qualify.ground_truth import (
 from stormlog.infer.qualify.recovery import Check
 from stormlog.infer.server_model import sha256_file
 from stormlog.infer.trace_kineto import GpuEvent
-from stormlog.infer.trace_nsys import load_nsys_sqlite
+from stormlog.infer.trace_nsys import load_nsys_kernels
 
 from .run_dir import verify
 
@@ -197,13 +197,11 @@ def assess(directory: Path, sqlite: Path, factor: float) -> list[Injection]:
         for ep in episodes
     ):
         raise ValueError("episode does not belong to this run and clock")
-    trace = load_nsys_sqlite(sqlite)
-    if trace.base_ns <= 0:
+    epoch, events = load_nsys_kernels(sqlite, name_contains="nccl")
+    if epoch <= 0:
         raise ValueError("Nsight export lacks a session UTC epoch")
     digest = sha256_file(sqlite)
-    return [
-        reconcile(ep, run.baseline, trace.gpu_events, factor, digest) for ep in episodes
-    ]
+    return [reconcile(ep, run.baseline, events, factor, digest) for ep in episodes]
 
 
 def main() -> int:
