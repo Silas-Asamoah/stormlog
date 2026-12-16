@@ -24,6 +24,7 @@ from .predicates import (
     REASON_NO_RECENT_SCRAPE,
     Entry,
     Evaluation,
+    SignalExceeds,
     WindowPredicate,
     overlaps,
     select_window,
@@ -192,6 +193,7 @@ class TriggerEngine:
             window_ns=int(spec.sustain.window * _NS),
             tick_ns=int(self.tick_seconds * _NS),
             scrape_timeout_ns=int(self.scrape_timeout_seconds * _NS),
+            require_interval=isinstance(predicate, SignalExceeds),
         )
         if selection.reason is not None:
             return Evaluation(DATA_GAP, reasons=(selection.reason,)), at_ns

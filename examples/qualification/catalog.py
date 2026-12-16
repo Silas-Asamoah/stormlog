@@ -3,16 +3,15 @@
 A type's label is what a correct diagnosis claims (``expects``), which other
 findings are neutral (``secondary`` through one of #218's edges, and
 ``allows``), and its cause class. Its method is how the harness injects it:
-neighbor traffic, pulses to a role's process, a profiler window, or nothing.
+neighbor traffic, a process pulse, a capture, a collector outage, peer
+copies, or an idle control.
 
-This harness covers the single-GPU offline types. The short twins (S-x),
-the TP=2 types (F5, R0, F6) and the outages (X1–X3) need #219's predicates, a
-second GPU and #220's tools; plans that name them are refused for now.
+Short twins inherit the fault label and use a shorter actuation window.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from stormlog.infer.qualify.ground_truth import Expectation, Neutral
@@ -26,15 +25,20 @@ from stormlog.infer.qualify.vocabulary import (
     MIXED_PREFILL_INTERFERENCE,
     PREFIX_CACHE_LOSS,
     QUEUE_SATURATION,
+    RANK_DELAY,
+    TRANSFER_DEGRADATION,
 )
 
+from .outages import OUTAGES
+
+OUTAGE = "collector_outage"
 NEIGHBOR = "neighbor"
 PULSE = "pulse"
 CAPTURE = "capture"
 NOTHING = "none"
 
-# Reserved for campaigns this harness doesn't run yet.
-NOT_YET = ("S-", "F5", "R0", "F6", "X1", "X2", "X3")
+TRANSFER = "peer_copy"
+TP_TYPES = ("F5", "R0", "F6")
 
 
 @dataclass(frozen=True)
@@ -159,23 +163,43 @@ CATALOG: dict[str, EpisodeType] = {
             ),
             default_dose={"seconds": 10},
         ),
+        EpisodeType(
+            "F5",
+            "fault",
+            PULSE,
+            (Expectation(RANK_DELAY, "worker", rank=1),),
+            pulse_role="worker_tp1",
+            default_dose={**_PULSE, "rank": 1},
+        ),
+        EpisodeType(
+            "R0",
+            "placebo",
+            PULSE,
+            pulse_role="worker_tp1",
+            default_dose={"pulse_ms": 5, "period_ms": 2000, "rank": 1},
+        ),
+        EpisodeType(
+            "F6", "fault", TRANSFER, _fault(TRANSFER_DEGRADATION, "interconnect")
+        ),
         EpisodeType("P", "placebo", PULSE, pulse_role="sidecar", default_dose=_PULSE),
         EpisodeType("N", "none", NOTHING),
+        *(EpisodeType(name, "instrumentation", OUTAGE) for name in OUTAGES),
     )
 }
+
+
+for _fault_id in ("F1", "F2", "F3", "F4a", "F4b"):
+    CATALOG[f"S-{_fault_id}"] = replace(CATALOG[_fault_id], id=f"S-{_fault_id}")
 
 
 def episode_type(name: str) -> EpisodeType:
     """A catalog row.
 
     Raises:
-        ValueError: for a type the catalog doesn't have, or one this
-            harness doesn't run yet.
+        ValueError: for an unknown episode type.
     """
     if name in CATALOG:
         return CATALOG[name]
-    if name.startswith(NOT_YET):
-        raise ValueError(f"episode type {name} is not run by this harness yet")
     raise ValueError(f"unknown episode type {name!r}")
 
 
@@ -184,7 +208,10 @@ __all__ = [
     "CATALOG",
     "NEIGHBOR",
     "NOTHING",
+    "OUTAGE",
     "PULSE",
+    "TP_TYPES",
+    "TRANSFER",
     "EpisodeType",
     "episode_type",
 ]

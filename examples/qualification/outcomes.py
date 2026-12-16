@@ -1,24 +1,18 @@
 """The victim's SLO outcomes, for the impact layer (#221 design A.6, layer 4).
 
 Each victim request is counted in the interval it arrived in (arrival
-membership: its intended arrival, else its send). This is a stand-in for
-#213's ``evaluate_request`` on the client criteria, which PR C uses once #213
-lands, and the rule is the same:
-
-- a request that did not succeed (timed out, rejected, errored, never sent,
-  cancelled) is a violation, whatever its latencies;
-- a successful one is a violation if any criterion fails (above its limit),
-  else ``unknown`` if any criterion's value is missing, not finite or
-  negative (no latency can be), else ``met``.
+membership: its intended arrival, else its send). The shared client SLO
+evaluator calls a violation a missed request.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Iterable
 
 from stormlog.infer.qualify.ground_truth import OutcomeCounts
+from stormlog.infer.slo import Criterion, SloSpec, evaluate_request
 
 MET = "met"
 VIOLATION = "violation"
@@ -36,33 +30,27 @@ class Slo:
     def defined(self) -> bool:
         return self.ttft_ms is not None or self.e2e_ms is not None
 
+    @cached_property
+    def spec(self) -> SloSpec:
+        limits = (("ttft", self.ttft_ms), ("e2e", self.e2e_ms))
+        return SloSpec(
+            name="SLO_DX",
+            criteria=tuple(
+                Criterion(metric, "client", limit)
+                for metric, limit in limits
+                if limit is not None
+            ),
+        )
+
 
 def outcome(record: dict[str, Any], slo: Slo) -> str:
-    if record.get("status") != "ok":
-        return VIOLATION
-    verdicts = {
-        _judge(value, limit)
-        for limit, value in (
-            (slo.ttft_ms, record.get("ttft_ms")),
-            (slo.e2e_ms, record.get("e2e_latency_ms")),
-        )
-        if limit is not None
-    }
-    if VIOLATION in verdicts:
-        return VIOLATION
-    return UNKNOWN if UNKNOWN in verdicts else MET
-
-
-def _judge(value: Any, limit: float) -> str:
-    """One criterion: unknown without a value a latency can have."""
-    real = isinstance(value, (int, float)) and not isinstance(value, bool)
-    if not real or not math.isfinite(value) or value < 0:
-        return UNKNOWN
-    return MET if value <= limit else VIOLATION
+    verdict = evaluate_request(record, slo.spec).outcome
+    return VIOLATION if verdict == "missed" else verdict
 
 
 def arrived_at(record: dict[str, Any]) -> int:
-    return int(record.get("intended_at_ns") or record["started_at_ns"])
+    intended = record.get("intended_at_ns")
+    return int(record["started_at_ns"] if intended is None else intended)
 
 
 def count_outcomes(

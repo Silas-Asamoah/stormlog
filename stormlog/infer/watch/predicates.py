@@ -89,6 +89,7 @@ def select_window(
     window_ns: int,
     tick_ns: int,
     scrape_timeout_ns: int = 0,
+    require_interval: bool = False,
 ) -> Selection:
     """The scrapes of the window ending at ``at_ns``, or a data-gap reason."""
     done = [entry for entry in history if entry[0].done_mono_ns <= at_ns]
@@ -97,7 +98,10 @@ def select_window(
     end = done[-1]
     if end[1].status != SCRAPE_OK:
         return Selection(reason=REASON_END_FAILED)
-    start = _start_entry(done, at_ns - window_ns, tick_ns)
+    # For a one-tick window the end itself is within the start tolerance.
+    # Signals need two distinct observations, even at this cadence.
+    candidates = done[:-1] if require_interval else done
+    start = _start_entry(candidates, at_ns - window_ns, tick_ns)
     if start is None:
         return Selection(reason=REASON_START_MISSING)
     first, last = start[0].done_mono_ns, end[0].done_mono_ns

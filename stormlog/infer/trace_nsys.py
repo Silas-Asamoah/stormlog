@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,7 @@ GPU_TABLES = {
     "CUPTI_ACTIVITY_KIND_MEMSET": "gpu_memset",
 }
 OPTIONAL_COLUMNS = ("shortName", "graphId", "graphNodeId")
+_MATCHING_NAMES = "from StringIds where instr(lower(value), lower(?)) > 0"
 GRAPH_TABLE = "CUPTI_ACTIVITY_KIND_GRAPH_TRACE"
 RUNTIME_TABLE = "CUPTI_ACTIVITY_KIND_RUNTIME"
 CUDA_TABLES = {*GPU_TABLES, GRAPH_TABLE, RUNTIME_TABLE}
@@ -60,13 +61,50 @@ NVTX_RANGE_TYPES = (59, 60)
 
 def load_nsys_sqlite(path: str | Path) -> KinetoTrace:
     """Read an ``nsys export --type sqlite`` file."""
-    path = Path(path)
+    with _open_export(Path(path)) as db:
+        return _load(db, Path(path))
+
+
+def load_nsys_kernels(
+    path: str | Path, *, name_contains: str
+) -> tuple[int, list[GpuEvent]]:
+    """Return the session epoch and matching kernels without importing launches.
+
+    The match is a literal, ASCII case-insensitive substring of shortName.
+    Keep the entire history of each matching kernel so callers can detect
+    ambiguous overlaps across the edges of a measurement window.
+    """
+    with _open_export(Path(path)) as db:
+        tables = _export_tables(db)
+        epoch = _session_start(db, tables)
+        table = "CUPTI_ACTIVITY_KIND_KERNEL"
+        if table not in tables or "shortName" not in _columns(db, table):
+            return epoch, []
+        strings = dict(
+            db.execute(f"select id, value {_MATCHING_NAMES}", (name_contains,))
+        )
+        if not strings:
+            return epoch, []
+        events = _gpu_events(
+            db,
+            table,
+            GPU_TABLES[table],
+            strings,
+            _devices(db, tables),
+            epoch,
+            name_contains=name_contains,
+        )
+        return epoch, list(events)
+
+
+@contextmanager
+def _open_export(path: Path) -> Iterator[sqlite3.Connection]:
     # SQLite reads a URI, so the name is percent-encoded: a raw "%6f" would
     # open a different file, and "#" or "?" would cut the name and drop mode=ro.
     uri = path.resolve().as_uri() + "?mode=ro"
     try:
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            return _load(db, path)
+            yield db
     except sqlite3.DatabaseError as exc:
         raise ValueError(f"not an Nsight Systems SQLite export: {exc}") from exc
     except TypeError as exc:
@@ -124,7 +162,7 @@ def _read_gpu_work(
     for table, kind in GPU_TABLES.items():
         if table in tables:
             trace.gpu_events.extend(
-                _gpu_events(db, table, kind, strings, devices, trace)
+                _gpu_events(db, table, kind, strings, devices, trace.base_ns)
             )
     if not devices.note:
         trace.notes.extend(_unnamed_devices_note(trace.gpu_events))
@@ -269,7 +307,9 @@ def _gpu_events(
     kind: str,
     strings: dict[int, str],
     devices: _Devices,
-    trace: KinetoTrace,
+    base_ns: int,
+    *,
+    name_contains: str | None = None,
 ) -> Iterator[GpuEvent]:
     columns = _columns(db, table)
     # Per-node graph captures mark their rows with graphNodeId; newer exporters
@@ -281,14 +321,18 @@ def _gpu_events(
         f"select start, end, deviceId, streamId, correlationId, globalPid, "
         f"{optional} from {table}"
     )
-    for row in db.execute(query):
+    params: tuple[str, ...] = ()
+    if name_contains is not None:
+        query += f" where shortName in (select id {_MATCHING_NAMES})"
+        params = (name_contains,)
+    for row in db.execute(query, params):
         start, end, device, stream, correlation, global_pid = row[:6]
         name_id, graph_id, node_id = row[6:]
         pid = split_global_id(int(global_pid))[0] if global_pid is not None else None
         uuid, device_name = devices.lookup(pid, _int(device))
         yield GpuEvent(
-            start_ns=trace.base_ns + int(start),
-            end_ns=trace.base_ns + int(end),
+            start_ns=base_ns + int(start),
+            end_ns=base_ns + int(end),
             kind=kind,
             name=strings.get(name_id, kind) if name_id is not None else kind,
             device=_int(device),

@@ -2535,3 +2535,96 @@ def test_the_victim_clock_comes_from_its_artifact_identity(tmp_path: Path) -> No
     records = _complete_records(path)
     assert [r["event_type"] for r in records] == ["infer.artifact"]
     assert _victim_clock(records) == "host-a/boot-1/unix_epoch_ns"
+
+
+def test_short_pulse_records_only_watcher_evidence(tmp_path: Path) -> None:
+    plan = _short_plan(
+        tmp_path / "plan.json",
+        {"type": "S-F4a", "dose": {"seconds": 0.3, "period_ms": 400}},
+    )
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        assert (
+            _inject(server, tmp_path, plan, "--target", f"engine_core={server.pid}")
+            == 0
+        )
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    (fault,) = load_injections(run / "truth" / "injections.jsonl")
+    assert len(fault.injected["pulses"]) == 1
+    assert fault.injected["predicate"]["kind"] == "host_stall"
+    assert fault.injected["predicate"]["samples"]
+    assert fault.times.predicate_duration_ns is None
+
+
+def test_collector_outages_require_exports_and_recovery(tmp_path: Path) -> None:
+    plan = _short_plan(
+        tmp_path / "plan.json", {"type": "X1"}, {"type": "X2"}, {"type": "X3"}
+    )
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        assert _inject(server, tmp_path, plan) == 0
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    assert verify(run) == []
+    episodes = load_injections(run / "truth" / "injections.jsonl")
+    assert [ep.episode_type for ep in episodes] == ["X1", "X2", "X3"]
+    assert (run / "truth" / "reference" / "collector.jsonl").stat().st_size
+    (export,) = [
+        record
+        for record in _complete_records(run / "run" / "victim.jsonl")
+        if record.get("component") == "export.otlp"
+    ]
+    categories = export["metadata"]["summary"]["categories"]
+    assert {"reset_after_send", "throttled", "timeout_after_send"} <= categories.keys()
+    slow = episodes[-1]
+    times = slow.times
+    assert times.action_end_ns is not None and times.effect_end_ns is not None
+    assert times.recovery_held_at_ns is not None
+    assert times.effect_end_ns == slow.injected["last_delay_end_ns"]
+    assert times.action_end_ns < times.effect_end_ns <= times.recovery_held_at_ns
+    transitions = export["metadata"]["summary"]["destination"]["transitions"]
+    assert any(
+        t["reason"] == "timeout_after_send"
+        and times.action_end_ns < t["at_ns"] <= times.effect_end_ns
+        for t in transitions
+    )
+    for ep in episodes:
+        assert ep.status == "valid", ep
+        assert ep.injected["affected_exports"] > 0
+        assert ep.times.effect_onset_ns == ep.injected["first_export_ns"]
+        if ep.episode_type != "X3":
+            assert ep.times.effect_end_ns == ep.times.action_end_ns
+        assert ep.times.recovery_held_at_ns == ep.injected["healthy_export_ns"]
+        assert ep.times.recovery_held_at_ns is not None
+
+
+def test_worker_pulse_without_trace_is_not_a_confirmed_fault(tmp_path: Path) -> None:
+    plan = _short_plan(tmp_path / "plan.json", {"type": "F5", "dose": {"rank": 0}})
+    with FakeEngineProcess(
+        ["--step-seconds", "0.002", "--hook-dir", str(tmp_path / "hook")]
+    ) as server:
+        peer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            assert (
+                _inject(
+                    server,
+                    tmp_path,
+                    plan,
+                    "--target",
+                    f"worker_tp0={server.pid}",
+                    "--target",
+                    f"worker_tp1={peer.pid}",
+                )
+                == 0
+            )
+        finally:
+            peer.terminate()
+            peer.wait()
+    run = tmp_path / "runs" / "q221-00000000000000bb"
+    (fault,) = load_injections(run / "truth" / "injections.jsonl")
+    assert fault.status == "not_realized"
+    assert fault.expects[0].rank == 0
+    assert fault.injected["workers"] == [server.pid, peer.pid]
+    assert fault.injected["pulses"]
+    assert fault.validity.actuation == "ok"

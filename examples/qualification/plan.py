@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from stormlog.infer.qualify.recovery import SECOND, Thresholds, base_type
 
-from .catalog import CAPTURE, NEIGHBOR, PULSE, EpisodeType, episode_type
+from .catalog import CAPTURE, NEIGHBOR, PULSE, TRANSFER, EpisodeType, episode_type
 from .neighbor import NeighborShape
 from .pulser import PulseRefused, check_schedule
 
@@ -78,10 +78,25 @@ class EpisodePlan:
 
     @property
     def row(self) -> EpisodeType:
-        return episode_type(self.type)
+        row = episode_type(self.type)
+        if self.type in ("F5", "R0"):
+            rank = self.dose.get("rank", 1)
+            return replace(
+                row,
+                pulse_role=f"worker_tp{rank}",
+                expects=tuple(replace(e, rank=rank) for e in row.expects),
+            )
+        return row
+
+    def duration(self, timeline: Timeline) -> float:
+        if self.type.startswith("S-"):
+            return float(self.dose["seconds"])
+        return timeline.episode
 
     def neighbor_shape(self) -> NeighborShape:
         dose = dict(self.dose)
+        if self.type.startswith("S-"):
+            dose.pop("seconds")
         return NeighborShape(
             input_tokens=int(dose.pop("input_tokens")),
             output_tokens=int(dose.pop("output_tokens")),
@@ -169,7 +184,16 @@ def parse_plan(record: Mapping[str, Any]) -> Plan:
         # the same round: every problem is listed at once. A plan that can't
         # be built even so is one more problem, never a bare TypeError.
         try:
-            problems += _sample_problems(_plan_of(record, episodes, "", 0))
+            plan = _plan_of(record, episodes, "", 0)
+            problems += _sample_problems(plan)
+            for index, episode in enumerate(episodes):
+                if episode.type.startswith("S-") and _fits(
+                    episode.dose.get("seconds"), _POSITIVE
+                ):
+                    if episode.duration(plan.timeline) >= plan.timeline.episode:
+                        problems.append(
+                            f"episodes[{index}]: short dose must be shorter than timeline.episode"
+                        )
         except (KeyError, TypeError, ValueError) as error:
             problems.append(f"malformed plan: {error}")
     if problems:
@@ -387,6 +411,24 @@ def _episode(entry: Mapping[str, Any]) -> EpisodePlan:
 def _dose_problems(index: int, episode: EpisodePlan) -> list[str]:
     where = f"episodes[{index}] ({episode.type})"
     method = episode.row.method
+    if episode.type in ("F5", "R0"):
+        rank = episode.dose.get("rank")
+        if type(rank) is not int or rank not in (0, 1):
+            return [f"{where}: rank must be 0 or 1"]
+    if method == TRANSFER:
+        devices = episode.dose.get("devices")
+        if (
+            not isinstance(devices, list)
+            or len(devices) != 2
+            or not all(type(d) is int and d >= 0 for d in devices)
+            or devices[0] == devices[1]
+        ):
+            return [
+                f"{where}: specify two distinct CUDA device indices in dose.devices"
+            ]
+    short = episode.type.startswith("S-")
+    if short and not _fits(episode.dose.get("seconds"), _POSITIVE):
+        return [f"{where}: short dose needs positive seconds"]
     try:
         if method == NEIGHBOR:
             episode.neighbor_shape()
@@ -394,6 +436,8 @@ def _dose_problems(index: int, episode: EpisodePlan) -> list[str]:
             check_schedule(
                 episode.dose["pulse_ms"] / 1000, episode.dose["period_ms"] / 1000
             )
+            if short and episode.dose["pulse_ms"] > 1000 * episode.dose["seconds"]:
+                return [f"{where}: pulse exceeds short dose"]
         elif method == CAPTURE and not 0 < float(episode.dose["seconds"]) <= 60:
             return [f"{where}: a capture lasts more than 0 and at most 60 s"]
     except (KeyError, TypeError, ValueError, PulseRefused) as error:
