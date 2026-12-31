@@ -1,0 +1,68 @@
+{
+  "version": "v0.4",
+  "description": "Per-metric medians of ten consecutive native Metal measurements on one Apple M5 Pro. Trials used the local artifact filesystem.",
+  "provenance": {
+    "date": "2026-12-11",
+    "profile": "pr",
+    "iterations": 5000,
+    "gate_mode": "record",
+    "harness_revision": "77701a3307f29ab73134353143ac331860c5dbbb",
+    "device": "Apple M5 Pro",
+    "os": "macOS 27.2.1 (26B131)",
+    "python": "3.14.7",
+    "mlx": "0.32.3",
+    "scratch": "local APFS disk",
+    "run_timestamps_utc": [
+      "2026-12-11T16:44:24Z",
+      "2026-12-11T16:45:11Z",
+      "2026-12-11T16:45:56Z",
+      "2026-12-11T16:46:45Z",
+      "2026-12-11T16:47:35Z",
+      "2026-12-11T16:48:24Z",
+      "2026-12-11T16:49:15Z",
+      "2026-12-11T16:50:02Z",
+      "2026-12-11T16:50:47Z",
+      "2026-12-11T16:51:32Z"
+    ]
+  },
+  "config": {
+    "allocation_kb": 512,
+    "iterations": 5000,
+    "mode": "all",
+    "overhead_scratch_root": null,
+    "profile": "pr",
+    "profile_equivalent_hours": 6.0,
+    "retention_validation": {
+      "flush_every_events": 50,
+      "flush_every_seconds": 2.0,
+      "retention_max_files": 2,
+      "retention_max_total_bytes": 24576,
+      "rollover_max_bytes": 8192,
+      "rollover_max_events": 200,
+      "sample_limit": 2048
+    },
+    "runtimes": {
+      "mlx_metal": {
+        "default_interval": 0.1,
+        "overhead_sample_count": 5000,
+        "soak_sample_count": 216000
+      }
+    }
+  },
+  "metrics": {
+    "mlx_metal.artifact_growth_bytes": 37338315.0,
+    "mlx_metal.collector_failure_event_count": 0.0,
+    "mlx_metal.cpu_overhead_pct": 1206.6916093563673,
+    "mlx_metal.final_retained_bytes": 174354910.0,
+    "mlx_metal.final_retained_files": 8.0,
+    "mlx_metal.history_dropped_alerts": 0.0,
+    "mlx_metal.history_dropped_events": 206002.0,
+    "mlx_metal.history_dropped_samples": 206002.0,
+    "mlx_metal.max_rss_delta_bytes": 3768320.0,
+    "mlx_metal.pruned_bytes": 321170208.0,
+    "mlx_metal.pruned_segment_count": 14.0,
+    "mlx_metal.rollover_count": 21.0,
+    "mlx_metal.rss_growth_per_24h_equiv": -87437061.2244898,
+    "mlx_metal.runtime_overhead_pct": 1250.5546221340355
+  }
+}

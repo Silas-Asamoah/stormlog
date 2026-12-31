@@ -898,10 +898,10 @@ def test_regression_gate_catches_injected_sleep_per_sample(
 
 # Off-CPU cost per emitted sample at which the shipped v0.4 regression gate
 # flips for runtime_overhead_pct, given a tracked run at the baseline's CPU
-# overhead and a 0.10 s unprofiled workload: (778.51 + 150 - 735.28) points of
+# overhead and a 0.10 s unprofiled workload: (706.23 + 150 - 706.38) points of
 # a 0.10 s reference spread over 5,000 samples. A baseline or tolerance change
 # that moves this number changes the gate's resolution and must be deliberate.
-OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE = 38.6
+OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE = 30.0
 
 
 def _overhead_metrics_for_off_cpu_cost(
@@ -972,8 +972,8 @@ def test_regression_gate_resolution_for_off_cpu_cost_per_sample() -> None:
             tolerances,
         )
 
-    below = _gate(38.0)
-    above = _gate(39.0)
+    below = _gate(OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE - 0.5)
+    above = _gate(OVERHEAD_GATE_OFF_CPU_THRESHOLD_US_PER_SAMPLE + 0.5)
 
     assert below[cpu_metric]["delta"] == pytest.approx(0.0, abs=1e-9)
     assert below[runtime_metric]["passed"] is True, below
@@ -1927,3 +1927,119 @@ def test_run_benchmark_harness_cpu_runtime_integration(
     assert soak["retention_validation"]["passed"] is True
     assert soak["retention_validation"]["checks"]["rollover_observed"] is True
     assert soak["retention_validation"]["checks"]["pruning_observed"] is True
+
+
+def test_record_selected_runtime_without_gate_assets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_runtimes(monkeypatch)
+    output = tmp_path / "record.json"
+    assert (
+        benchmark_harness.main(
+            [
+                "--runtime",
+                "tfmemprof_cpu",
+                "--check",
+                "--gate-mode",
+                "record",
+                "--budgets",
+                str(tmp_path / "missing.json"),
+                "--artifact-root",
+                str(tmp_path / "artifacts"),
+                "--output",
+                str(output),
+            ]
+        )
+        == ExitCode.OK
+    )
+    report = json.loads(output.read_text())
+    assert set(report["runtimes"]) == {"tfmemprof_cpu"}
+    assert report["passed"] and report["metrics"]
+
+
+def test_record_fails_when_selected_runtime_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("Metal unavailable")
+
+    monkeypatch.setattr(benchmark_harness, "_run_runtime_report", unavailable)
+    output = tmp_path / "record.json"
+    assert (
+        benchmark_harness.main(
+            [
+                "--runtime",
+                "mlx_metal",
+                "--check",
+                "--gate-mode",
+                "record",
+                "--artifact-root",
+                str(tmp_path / "artifacts"),
+                "--output",
+                str(output),
+            ]
+        )
+        == ExitCode.GATE_FAILED
+    )
+    assert json.loads(output.read_text())["failure_diagnostics"] == [
+        "mlx_metal: unavailable - Metal unavailable"
+    ]
+
+
+@pytest.mark.parametrize("lane", ["jax_cpu", "mlx_metal"])
+def test_new_lane_uses_its_own_regression_baseline(
+    lane: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = benchmark_harness.load_regression_baseline(
+        benchmark_harness._default_runtime_baseline_path(lane)
+    )
+    assert set(baseline["config"]["runtimes"]) == {lane}
+    metrics = baseline["metrics"]
+    assert set(metrics) == {f"{lane}.{key}" for key in _BUDGET_METRICS}
+    output = tmp_path / "report.json"
+    argv = [
+        "--runtime",
+        lane,
+        "--check",
+        "--output",
+        str(output),
+        "--artifact-root",
+        str(tmp_path / "artifacts"),
+    ]
+
+    def replay(
+        spec: benchmark_harness.RuntimeSpec, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert spec.name == lane
+        return {
+            "status": "ok",
+            "overhead": {
+                "metrics": {key.split(".")[1]: value for key, value in metrics.items()}
+            },
+        }
+
+    monkeypatch.setattr(benchmark_harness, "_run_runtime_report", replay)
+    assert benchmark_harness.main(argv) == ExitCode.OK
+    report = json.loads(output.read_text())
+    assert set(report["regression_checks"]) == set(metrics)
+    metric = f"{lane}.artifact_growth_bytes"
+    metrics[metric] += report["tolerances"][metric] + 1
+    assert benchmark_harness.main(argv) == ExitCode.GATE_FAILED
+    assert not json.loads(output.read_text())["regression_checks"][metric]["passed"]
+
+
+def test_mlx_benchmark_exercises_real_sink_with_fake_metal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from stormlog.mlx import tracker
+    from tests.mlx_fakes import FakeCore, make_runtime
+
+    core = FakeCore()
+    monkeypatch.setattr(tracker, "MLXRuntime", lambda device_id: make_runtime(core))
+    validation = benchmark_harness._run_retention_validation(
+        benchmark_harness._RUNTIME_SPECS["mlx_metal"], tmp_path / "retention"
+    )
+    assert validation["passed"]
+    assert validation["stats"]["final_retained_bytes"] > 0
+    assert validation["stats"]["history_retained_samples"] > 2
+    assert "active_memory" in core.calls

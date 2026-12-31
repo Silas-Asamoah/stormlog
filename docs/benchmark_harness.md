@@ -9,8 +9,9 @@
 The v0.4 benchmark harness measures always-on monitoring as a benchmarked
 operability budget, not just as a point-in-time benchmark.
 
-It still supports the same two gate modes:
+It supports three gate modes:
 
+- `record`: collect metrics and check runtime health and retention during calibration
 - `budget`: compare current metrics to absolute max thresholds
 - `regression`: compare current metrics to a checked-in baseline plus allowed deltas
 
@@ -22,6 +23,42 @@ On top of that, v0.4 extends the benchmark coverage to:
 - rollover and retention validation
 - history truncation diagnostics
 - actionable failure reporting
+
+## New JAX CPU and native MLX benchmark lanes
+
+Select a new lane with `--runtime jax_cpu` or `--runtime mlx_metal`.
+The default invocation runs the original two CPU lanes. All four use the
+same reference allocation workload, overhead trial selection, process RSS
+checkpoints and forced-retention exercise.
+
+- **JAX CPU** uses a real CPU device and the JAX tracker's phase API. Each
+  scheduled sample opens and closes a phase, producing two sink events. JAX CPU
+  can lack device allocator counters. The tracker records counter availability in
+  `events.json`. Soak RSS comes from the host process.
+- **Native MLX** reads the Metal process allocator through the MLX tracker
+  and emits one sample per scheduled interval. The runtime requires a usable Metal device.
+  The dedicated `Native MLX Metal benchmark` workflow runs on a manually
+  selected revision on the project's Apple Silicon runner. PR CI runs the
+  JAX CPU benchmark on Ubuntu. Both workflows publish the JSON report.
+
+Run each gate from a source checkout with the corresponding optional
+dependency installed (`.[jax]` or `.[mlx]`).
+
+```bash
+# Ubuntu with a RAM-backed scratch directory
+JAX_PLATFORMS=cpu python -m examples.cli.benchmark_harness --runtime jax_cpu --check \
+  --overhead-scratch-root /dev/shm/stormlog-benchmark --output artifacts/jax_cpu.json
+
+# Apple M5 Pro with native Metal
+python -m examples.cli.benchmark_harness --runtime mlx_metal --check \
+  --output artifacts/mlx_metal.json
+```
+
+Each command selects its own six-hour PR regression baseline. Use
+`--gate-mode record` to collect a different profile, run a single scenario,
+or measure another chip. With `--check`, record mode still fails on an
+unavailable runtime or failed retention checks. Budget mode for a new lane
+requires a matching `--budgets` file.
 
 ## Default operating assumptions
 
@@ -45,8 +82,9 @@ rollover and pruning are exercised even in fast local runs.
 collects the same number of samples that a 24-hour run would emit at the
 runtime’s default interval:
 
-- `gpumemprof_cpu`: `864000` samples at `0.1s`
-- `tfmemprof_cpu`: `86400` samples at `1.0s`
+- `gpumemprof_cpu` and `mlx_metal` each emit `864000` samples at `0.1s`
+- `tfmemprof_cpu` emits `86400` samples at `1.0s`
+- `jax_cpu` emits `86400` phase pairs at `1.0s`
 
 ## Modes
 
@@ -162,11 +200,6 @@ the report as `config.overhead_scratch_root` and `overhead.scratch_root`.
 Regressions that add wall time per sample (a sleep, a lock wait) still fail
 the gate; see the injected-sleep test in `tests/test_benchmark_harness.py`.
 
-The v0.4 baseline was recorded before `--overhead-scratch-root` existed, so
-its `runtime_overhead_pct` includes about 43 points of disk wait (778.51
-runtime versus 735.28 CPU). Record the next baseline with the same flag CI
-uses; issue #255 tracks that re-baseline.
-
 ### Soak RSS measurement window
 
 The soak reads process RSS at 50 evenly spaced checkpoints while samples are
@@ -194,7 +227,7 @@ The v0.4 report includes:
 - `config`: comparison config plus runtime-specific sample counts
 - `runtimes`: per-runtime overhead, soak, retention-validation, and diagnostic data
 - `metrics`: flattened per-runtime metrics used for gating
-- `budget_checks` or `regression_checks`
+- `budget_checks` or `regression_checks` when comparing against thresholds
 - `failure_diagnostics`: actionable failures with collector, sink, and history context
 - `passed`
 
@@ -233,14 +266,85 @@ The v0.4 harness reads:
 
 - `docs/benchmarks/v0.4_operating_budget.json`
 - `docs/benchmarks/v0.4_baseline.json`
+- `docs/benchmarks/v0.4_jax_cpu_baseline.json`
+- `docs/benchmarks/v0.4_mlx_metal_baseline.json`
 - `docs/benchmarks/v0.4_tolerances.json`
 
-Telemetry v4 intentionally repeats the complete memory-capability declaration
-in each canonical event so standalone JSONL records remain self-describing. The
-v0.4 PR tolerances include that bounded serialization and retained-record cost
-for the PyTorch and TensorFlow CPU reference lanes; event-count, file-count,
-rollover, and CPU-overhead gates remain unchanged.
+### Calibrating the new lanes
 
-Update these files only with an intentional benchmark refresh. Run the harness
-with the same profile and config as CI, inspect the new metrics, then commit the
-asset update separately from unrelated code.
+The December 11, 2026 JAX CPU baseline uses the median of each metric from
+[ten Ubuntu jobs in one workflow](https://github.com/Silas-Asamoah/stormlog/actions/runs/48828227866).
+The native MLX baseline uses ten consecutive runs on one Apple M5 Pro with
+local disk storage. Each baseline records its environment and source revision.
+To repeat the measurements, run the matching command above ten times with
+`--gate-mode record` and unique output paths. Check both the runtime status
+and retention checks before taking per-metric medians.
+
+The largest CPU or wall-time increase above the median was about 27 points
+for JAX and 78 points for MLX in the calibration runs. The initial allowances
+are 100 and 250 percentage points respectively, giving room for variation
+across runs. Both lanes use the CPU fallback's byte and RSS allowances.
+The event, sample, file, rollover and pruning counts were constant, so their
+allowed increases are zero. A negative RSS growth value means the process
+released memory between the warmup and final checkpoints.
+
+### Refreshing the original CPU baselines
+
+Telemetry v4 stores the memory-capability declaration in each event so readers
+can interpret individual JSONL records. When an intentional format change
+affects sink size, update the baseline in the same PR and explain the expected
+cost. The byte tolerances express how much *additional* growth CI will allow.
+
+1. Select about two weeks of upstream `benchmark-regression-artifacts` with
+   head branch `main` or `release/dev`. Use at least ten distinct runs of the
+   PR profile, counting each run once. Check the workflow flags, both runtime
+   statuses, sample counts, and scratch root. For a format change, confirm
+   the reports contain the new format before using them for its size baseline.
+2. Download each report with
+   `gh run download RUN_ID -R Silas-Asamoah/stormlog -n benchmark-regression-artifacts -D reports/RUN_ID`.
+   For each affected key, take the median of its top-level `metrics` value in
+   `ci_regression.json`. Each report already contains the selected overhead
+   trial. Cross-check overhead against the nightly reports. Use the six-hour
+   PR profile for soak RSS and sink sizes.
+3. Record the run IDs, checked-out commits, runner images, Python version and
+   flags here. Replay the proposed baseline and tolerances against recent PR
+   reports with `evaluate_regressions`. On a fresh PR gate, inspect the byte
+   deltas in both lanes and verify the overhead and RSS checks pass.
+
+#### November–December 2026 measurements
+
+The November 27–December 10 UTC window contained 12 qualifying PR-profile
+runs. Each used GitHub Actions `ubuntu-24.04`, Python 3.10.22,
+`tensorflow-cpu==2.15.0`, and the following workload flags. The output and
+artifact directories were `artifacts/benchmarks/ci_regression.json` and
+`artifacts/benchmarks/ci_scenarios`.
+
+```text
+--check --profile pr --mode all --gate-mode regression --iterations 5000
+--baseline docs/benchmarks/v0.4_baseline.json
+--tolerances docs/benchmarks/v0.4_tolerances.json
+--overhead-scratch-root /dev/shm/stormlog-benchmark
+```
+
+| Actions run | Checked-out commit | Runner image version |
+| --- | --- | --- |
+| [46409459829](https://github.com/Silas-Asamoah/stormlog/actions/runs/46409459829) | `9a497b219300` | `20261122.23.1` |
+| [47114107992](https://github.com/Silas-Asamoah/stormlog/actions/runs/47114107992) | `a5b3fbf00807` | `20261122.23.1` |
+| [47114193352](https://github.com/Silas-Asamoah/stormlog/actions/runs/47114193352) | `c3f1f7795ab9` | `20261122.23.1` |
+| [47191650916](https://github.com/Silas-Asamoah/stormlog/actions/runs/47191650916) | `2c0008ab5486` | `20261129.29.1` |
+| [47192511471](https://github.com/Silas-Asamoah/stormlog/actions/runs/47192511471) | `4c1c6219bb84` | `20261129.29.1` |
+| [47386685589](https://github.com/Silas-Asamoah/stormlog/actions/runs/47386685589) | `7254343d3405` | `20261129.29.1` |
+| [48038292805](https://github.com/Silas-Asamoah/stormlog/actions/runs/48038292805) | `85c3b048f8fd` | `20261129.29.1` |
+| [48533100522](https://github.com/Silas-Asamoah/stormlog/actions/runs/48533100522) | `08d2015979c4` | `20261129.29.1` |
+| [48533320286](https://github.com/Silas-Asamoah/stormlog/actions/runs/48533320286) | `00c878a6dac6` | `20261129.29.1` |
+| [48558408965](https://github.com/Silas-Asamoah/stormlog/actions/runs/48558408965) | `2dd2236d96ce` | `20261129.29.1` |
+| [48558589190](https://github.com/Silas-Asamoah/stormlog/actions/runs/48558589190) | `6d4922844db9` | `20261129.29.1` |
+| [48568416295](https://github.com/Silas-Asamoah/stormlog/actions/runs/48568416295) | `3e5461233061` | `20261129.29.1` |
+
+The `gpumemprof_cpu` CPU-overhead median was 706.38%, with individual results
+from 513.89% to 825.34%. Thirteen nightly reports in the same window had a
+526.66% median. Pooling all 34 PR-profile reports across branches with the
+13 nightly reports would give 634.15% and fail four historical PR runs with
+the 150-point tolerance. The main and release branch median passed all 34
+replays. The three restored `gpumemprof_cpu` allowances are 2 MB for artifact
+growth, 16 MB for retained bytes, and 64 MB for pruned bytes (decimal MB).
