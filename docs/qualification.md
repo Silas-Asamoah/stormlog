@@ -710,9 +710,116 @@ inside the stop call while its step loop waits, so the stop's interval, plus
 T2 names no mixed prefill. It isn't secondary, because no #218 edge leads
 from a workload change to it. It isn't allowed either: an info
 workload-change finding is never a false claim, so allowing the kind would
-only mask a real mixed-prefill fault. The short twins (S-x), the TP=2 types
-(F5, R0, F6) and the outages (X1–X3) are refused for now: they need #219's
-predicates, a second GPU and #220's tools.
+only mask a real mixed-prefill fault.
+
+**Short faults.** `S-F1`, `S-F2`, `S-F3`, `S-F4a` and `S-F4b` use the parent
+fault's dose and recovery rules. Add a positive `dose.seconds` shorter than
+`timeline.episode`, e.g. `{"type":"S-F2","dose":{"seconds":3}}`. A pulse must
+fit in that interval. The requested duration limits traffic generation or
+pulse scheduling. Requests can still drain after it ends.
+
+From actuation through recovery, the reference scrapes feed the watcher's
+`SignalExceeds` predicate over `thresholds.window` seconds, using the baseline
+hit ratio for prefix loss. Even a one-tick signal window needs a separate
+earlier scrape. `injected.predicate.samples` records the decisions.
+`times.predicate_duration_ns` is the longest span between consecutive
+violating observations. Missing observations break a streak. A single
+violation or only clear samples gives zero. With no usable window the
+duration is null, including host stalls that need hook data. This measurement
+does not determine whether the reference channel confirmed the fault.
+
+**Two-worker experiments.** Use a vLLM server with tensor parallelism set
+to two. Supply `--api-server-pid` or name both workers with
+`--target worker_tp0=PID0 --target worker_tp1=PID1`. The two live processes
+must be distinct. Example plan entries follow.
+
+```json
+[
+  {"type":"R0","dose":{"rank":1}},
+  {"type":"F5","dose":{"rank":1,"pulse_ms":100,"period_ms":2000}},
+  {"type":"F6","dose":{"devices":[0,1]}}
+]
+```
+
+R0 applies a 5 ms control pulse by default. F5 pulses the selected worker
+and labels that rank as the origin of the delay. F6 creates contention by
+copying 8 MiB buffers back and forth in a separate PyTorch process for
+`timeline.episode` seconds. Set `devices` to the two CUDA indices visible to
+the injector that correspond to the server's GPUs. Both directions must
+support peer access. The harness records the worker PIDs, completed bytes
+and copy interval. A failed copy cannot count as a realized fault.
+
+Record the server and both workers in Nsight Systems with CUDA tracing
+enabled. Include baseline and fault windows in the same capture. After the
+run, export the trace as SQLite and write a separate set of injection
+records for scoring. Choose the slowdown factor before running the
+experiment. The factor of 2 below is illustrative.
+
+```bash
+nsys export --type sqlite -o server.sqlite server.nsys-rep
+python -m examples.qualification.tp_evidence --run "$RUN" \
+  --nsys server.sqlite --factor 2 > tp-injections.jsonl
+```
+
+The original checksummed run stays unchanged. F5 and F6 start as
+`not_realized` even after a successful injection. The trace check pairs
+identically named NCCL kernels that overlap in time, one per worker.
+It excludes ambiguous groups with more than two overlapping launches.
+Each worker's baseline is its median duration across matched pairs of
+that name. A kernel name confirms the fault only if **more than half**
+of its matched pairs during the fault meet the corresponding rule.
+
+- **F5** requires the peer to start earlier, wait across at least part of
+  the confirmed stop and slow by the specified factor. The pulsed rank
+  must stay below that factor. It may join the peer after the pulse ends.
+- **F6** requires both workers to slow by the factor in the same pair.
+  Their shared execution interval must overlap the peer traffic.
+
+The output includes the trace digest, pair counts, baseline median durations
+in nanoseconds and median ratios in rank order. The scorer reads only NCCL
+kernels from the SQLite export. Missing or unmatched evidence cannot confirm
+a fault.
+
+For F5, inspect each kernel's `pulses` in injection order. Each entry gives
+the confirmed stop duration and overlapping and matching pair counts.
+`matching_across_resume` counts matches where the stopped rank joined at
+or after the harness sent SIGCONT. `max_wait_overlap_ns` measures how much of the stop fell
+between the two kernel starts for the longest matching gap. It is zero
+when no pair matched. A stopped host can leave queued work on the GPU, so
+many short collectives can precede one long wait. A pair spanning multiple
+stops contributes once to the overall count. A valid R0 control records the
+same measurements under `injected.nccl_control` without changing its status.
+
+For F6, compare `matching_pairs / pairs` during copies with
+`baseline_matching_pairs / baseline_pairs`. Both fractions use the same
+per-rank baseline medians. `only_rank_slowed_pairs` counts pairs in which
+just rank 0 or just rank 1 reached the factor, in that order. These
+diagnostics leave the majority rule unchanged.
+
+The command exits 4 if no F5 or F6 ran or any such fault remains invalid.
+These are exploratory checks. They do not establish diagnosis support or
+a calibrated production threshold.
+
+**Collector outages.** Add `{"type":"X1"}`, `{"type":"X2"}` or `{"type":"X3"}`
+to a plan. The harness starts a private loopback OTLP collector for the
+whole run and sets the victim's endpoint and one-second probe interval.
+Omit those flags, OTLP file destinations and headers from the victim
+arguments. Each fault lasts `timeline.episode` seconds.
+
+| Episode | What the collector does |
+| --- | --- |
+| X1 | Disconnect before storing the batch. This simulates a lost connection. A real collector restart is a [separate experiment](inference_export.md). |
+| X2 | Return HTTP 503 without storing the batch. |
+| X3 | Store the batch, then delay its reply for 8 seconds, past the 5-second attempt deadline. |
+
+An outage counts only when an export actually encounters it. For X3 the
+effect lasts until both the outage window and the last delayed reply's wait
+have ended. The action end still records when new delays stopped. Recovery needs
+a fresh successful export after any delayed replies have drained. Compare
+the victim's `export.otlp` summary with `truth/reference/collector.jsonl`.
+The episode records the number of affected exports and cumulative counts of
+raw and unique spans. These are instrumentation episodes, outside the
+false-positive population.
 
 A plan, `stormlog.qualify.plan/1`, holds:
 - the profile and a seed;
@@ -799,7 +906,8 @@ One run goes:
    recovery has held, at least the minimum after its action, and its own
    clean time (30 s by default) after the previous effect ended. Then it is
    actuated by neighbor traffic, pulses (one each period from the episode's
-   start, as many as end within it), a profiler window or nothing, and its
+   start, as many as end within it), a profiler window, a collector outage,
+   peer copies or an idle control, and its
    recovery is watched live. A recovery timeout skips the remaining
    episodes; they are published as `not_actuated`.
 5. **Final recovery.** The victim is stopped with its `--stop-file`: its
@@ -948,9 +1056,8 @@ forger:** they have no key, so whoever rewrites a file, `SHA256SUMS`, its
 count line and the sidecar together passes `verify`. Trust in a run rests
 on where it is kept, not on the sums.
 
-**The victim's outcomes** for impact are a stand-in for #213's
-`evaluate_request` on the client criteria, used until #213 lands, and the
-rule is the same:
+**The victim's outcomes** use the shared `evaluate_request` function with
+the plan's client TTFT and end-to-end limits.
 - **Violation:** a request that did not succeed (timed out, rejected, in
   error, never sent, or cancelled), or a successful one with a criterion
   above its limit.

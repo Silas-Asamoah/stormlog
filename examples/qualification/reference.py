@@ -19,20 +19,16 @@ import json
 import re
 import shutil
 import time
-import urllib.error
-import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from stormlog.infer.qualify.recovery import Point, Signals
 from stormlog.infer.quantiles import quantile
-from stormlog.infer.vllm_metrics import (
-    CompactScrape,
-    compact_scrape,
-    parse_prometheus_text,
-)
+from stormlog.infer.vllm_metrics import CompactScrape
+from stormlog.infer.vllm_scraper import VllmMetricsScraper
+from stormlog.infer.vllm_telemetry import MARKER_INTERVAL, VllmScrapeRecord
 
 from .victim import SENDS
 
@@ -451,17 +447,29 @@ def _prefix_counters(scrape: Scrape) -> tuple[float, float] | None:
     return scrape.prefix_queries, scrape.prefix_hits
 
 
-def scrape_metrics(url: str, *, timeout_seconds: float = 5.0) -> Scrape:
+def scrape_metrics(
+    url: str,
+    *,
+    timeout_seconds: float = 5.0,
+    observe: Callable[[VllmScrapeRecord], None] | None = None,
+) -> Scrape:
     """One ``/metrics`` scrape: the waiting count summed over engines, the
     highest KV usage and the prefix-cache counters summed over engines, at
     the time the answer arrived."""
-    try:
-        with urllib.request.urlopen(url, timeout=timeout_seconds) as answer:
-            text = answer.read().decode("utf-8")
-    except (OSError, urllib.error.URLError) as error:
-        return Scrape(time.time_ns(), None, None, repr(error))
-    at_ns = time.time_ns()
-    values = compact_scrape(parse_prometheus_text(text))
+    record = VllmMetricsScraper(
+        url=url,
+        interval_seconds=1,
+        timeout_seconds=timeout_seconds,
+        session_id="reference",
+        run_id="reference",
+        clock_domain="client",
+    ).scrape(marker=MARKER_INTERVAL)
+    if observe is not None:
+        observe(record)
+    at_ns = record.completed_at_ns or record.observed_at_ns
+    values = record.scrape
+    if values is None:
+        return Scrape(at_ns, None, None, record.error)
     waiting = _floats(values.series(WAITING).values())
     usage = _floats(values.series(KV_USAGE).values())
     queries = _counter(values, PREFIX_QUERIES)
@@ -516,6 +524,7 @@ class ReferenceChannel:
         self.metrics_url = metrics_url
         self.scrape_log = reference_dir / "scrapes.jsonl"
         self.scrapes: list[Scrape] = []
+        self.observe: Callable[[VllmScrapeRecord], None] | None = None
         self.victim_artifact = victim_artifact
         self.victim_prefix = victim_prefix
         self.sends = probes_dir / SENDS
@@ -549,7 +558,7 @@ class ReferenceChannel:
             self._apply(record, seen)
             pending.popleft()
         if scrape:
-            taken = scrape_metrics(self.metrics_url)
+            taken = scrape_metrics(self.metrics_url, observe=self.observe)
             self.scrapes.append(taken)
             _append_lines(self.scrape_log, [taken.to_record()])
 

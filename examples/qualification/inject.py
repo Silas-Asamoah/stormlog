@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -60,6 +61,7 @@ from stormlog.infer.qualify.recovery import (
     WAIT,
     Actions,
     Baseline,
+    Check,
     Context,
     GapStats,
     Signals,
@@ -77,16 +79,20 @@ from stormlog.infer.qualify.recovery import (
     recovery_blocked,
 )
 from stormlog.infer.server_clock import client_clock_domain
+from stormlog.infer.vllm_telemetry import VllmScrapeRecord
 
 from .capture import capture_window
-from .catalog import CAPTURE, NEIGHBOR, PULSE
+from .catalog import CAPTURE, NEIGHBOR, OUTAGE, PULSE, TP_TYPES, TRANSFER
 from .fake_engine.process import _environment
 from .neighbor import Neighbor
+from .outages import OUTAGES, OutageCollector
 from .outcomes import Slo, count_outcomes
 from .plan import POLL_SECONDS, EpisodePlan, Plan
 from .pulser import ContinuedByOther, Pulser, Target, handle_termination
 from .reference import ReferenceChannel
 from .run_dir import RunDirectory
+from .short import ShortPredicate
+from .transfer import peer_traffic, worker_pids
 from .victim import read_marker
 
 MARKER_TIMEOUT_SECONDS = 120.0
@@ -266,6 +272,11 @@ class InjectionRun:
         # How late a step's record may reach the channel: at least a poll
         # period, until the baseline measures it.
         self._record_lag_ns = int(poll_seconds * SECOND)
+        self._recent: deque[VllmScrapeRecord] = deque(
+            maxlen=self.thresholds.window_ns // max(1, self._record_lag_ns) + 2
+        )
+        self._predicate: ShortPredicate | None = None
+        self.collector: OutageCollector | None = None
 
     # ------------------------------------------------------------ the run
 
@@ -342,6 +353,29 @@ class InjectionRun:
         (directory.truth / "plan.json").write_text(
             json.dumps(self.plan.to_record(), indent=2, sort_keys=True)
         )
+        if any(e.type in TP_TYPES for e in self.plan.episodes):
+            worker_pids(self.server.targets)
+        if any(e.row.method == OUTAGE for e in self.plan.episodes):
+            reserved = (
+                "--otlp-endpoint",
+                "--otlp-file",
+                "--otlp-header",
+                "--otlp-probe-interval",
+            )
+            if any(arg.split("=")[0] in reserved for arg in self.victim_arguments):
+                raise ValueError(
+                    "outage plans manage the victim's OTLP destination and probe interval"
+                )
+            self.collector = OutageCollector(directory.reference / "collector.jsonl")
+            self.collector.start()
+            self.victim_arguments.extend(
+                [
+                    "--otlp-endpoint",
+                    f"http://{self.collector.address}",
+                    "--otlp-probe-interval",
+                    "1",
+                ]
+            )
         self.channel = self._channel()
         _start_unsignalled(poller)
 
@@ -357,8 +391,12 @@ class InjectionRun:
         victim's drain short, and is returned to act on once the run is
         published, so it can't leave the run half written."""
         with held:
-            if victim is not None:
-                self._stop_victim(victim, held)
+            try:
+                if victim is not None:
+                    self._stop_victim(victim, held)
+            finally:
+                if self.collector is not None:
+                    self.collector.stop()
             if held.received and progress.failure is None:
                 # The victim's drain was cut short: its artifact isn't whole.
                 progress.failure = "interrupted"
@@ -425,6 +463,18 @@ class InjectionRun:
     ) -> _Attempt:
         # An episode starts only once its clean time has passed (alignment).
         self._sleep_until(clean_since + int(self.plan.timeline.min_clean * SECOND))
+        predicate = None
+        if episode.type.startswith("S-"):
+            predicate = ShortPredicate(
+                episode.row.expects[0].kind,
+                baseline,
+                self.thresholds.window_ns,
+                int(self.poll_seconds * SECOND),
+            )
+            with self._lock:
+                for record in self._recent:
+                    predicate.observe(record, warmup=True)
+                self._predicate = predicate
         started, started_mono = self.clock(), time.monotonic_ns()
         self._pulser = None
         try:
@@ -452,12 +502,25 @@ class InjectionRun:
         onset = _action_onset(actions, started)
         decision, timing = self._recover(episode, baseline, actions, onset, ended)
         injected = {**injected, "recovery_lateness_ns": _lateness(timing, ended)}
+        if predicate is not None:
+            with self._lock:
+                self._predicate = None
+            injected["predicate"] = predicate.record()
         if episode.row.method == PULSE:
             self._mark_landings(injected)
         context = Context(
             self._signals(), baseline, actions, onset, self.clock(), self.thresholds
         )
-        realized, checks = realization(episode.type, context, timing)
+        if episode.row.method == OUTAGE:
+            assert self.collector is not None
+            evidence = self.collector.evidence()
+            injected.update(evidence)
+            realized = evidence["affected_exports"] > 0
+            checks = [
+                Check("export_during_outage", realized, evidence["affected_exports"])
+            ]
+        else:
+            realized, checks = realization(episode.type, context, timing)
         blocked = recovery_blocked(episode.type, context) if decision == TIMEOUT else ()
         if blocked:
             # Not just a timeout: recovery could never hold (N0).
@@ -501,6 +564,32 @@ class InjectionRun:
         self, index: int, episode: EpisodePlan
     ) -> tuple[Actions, bool, dict[str, Any]]:
         method = episode.row.method
+        if episode.type in TP_TYPES:
+            workers = worker_pids(self.server.targets)
+            if method == TRANSFER:
+                traffic = peer_traffic(
+                    episode.dose["devices"], self.plan.timeline.episode
+                )
+                return (
+                    Actions(transfer_started_ns=traffic["start_ns"]),
+                    True,
+                    {
+                        "method": TRANSFER,
+                        "workers": workers,
+                        "traffic": traffic,
+                        "dose": dict(episode.dose),
+                    },
+                )
+            actions, ok, injected = self._pulse(episode)
+            return actions, ok, {**injected, "workers": workers}
+        if method == OUTAGE:
+            assert self.collector is not None
+            try:
+                self.collector.begin(episode.type)
+                self._sleep_for(self.plan.timeline.episode)
+            finally:
+                self.collector.restore()
+            return Actions(), True, {"method": OUTAGE, "mode": OUTAGES[episode.type]}
         if method == NEIGHBOR:
             return self._neighbor(index, episode)
         if method == PULSE:
@@ -518,7 +607,7 @@ class InjectionRun:
             shape=episode.neighbor_shape(),
             endpoint=self.server.endpoint,
             model=self.server.model,
-            duration_seconds=self.plan.timeline.episode,
+            duration_seconds=episode.duration(self.plan.timeline),
             output=self.directory.truth / f"neighbor-{index}.jsonl",
             seed=self.plan.seed + index,
         )
@@ -555,7 +644,7 @@ class InjectionRun:
         pulse_s, period_s = pulse_ms / 1000, period_ms / 1000
         # Every pulse that ends within the episode, one each period from its
         # start; counted in ms, since in seconds 9.9 // 1.1 is 8.0.
-        episode_ms = self.plan.timeline.episode * 1000
+        episode_ms = episode.duration(self.plan.timeline) * 1000
         count = max(1, int((episode_ms - pulse_ms) // period_ms) + 1)
         with Pulser(target, max_pulse_seconds=pulse_s) as pulser:
             self._pulser = pulser  # kept for the record if interrupted
@@ -689,6 +778,9 @@ class InjectionRun:
         action_end: int,
         now: int,
     ) -> Timing:
+        if episode.row.method == OUTAGE:
+            assert self.collector is not None
+            return self.collector.timing(onset, action_end)
         context = Context(
             self._signals(), baseline, actions, onset, now, self.thresholds
         )
@@ -768,6 +860,9 @@ class InjectionRun:
             effect_basis=attempt.timing.basis,
             recovery_held_at_ns=attempt.timing.recovery_held_at_ns,
             priming_check=truth.priming_record(),
+            predicate_duration_ns=attempt.injected.get("predicate", {}).get(
+                "duration_ns"
+            ),
         )
         impact = _impact(attempt.timing, truth.slo, truth.records, truth.baseline)
         status = decide_status(
@@ -783,6 +878,8 @@ class InjectionRun:
             realized=attempt.realized,
             recovered=attempt.decision == START,
         )
+        if row.id in ("F5", "F6"):
+            attempt.injected["recovered"] = attempt.decision == START
         labelled = [f"{e.kind}@{e.component}" for e in row.expects]
         validity = Validity(
             actuation=_actuation(attempt),
@@ -818,7 +915,7 @@ class InjectionRun:
     # ------------------------------------------------------------ helpers
 
     def _channel(self) -> ReferenceChannel:
-        return ReferenceChannel(
+        channel = ReferenceChannel(
             hook_root=self.server.hook_root,
             metrics_url=f"{self.server.base_url}/metrics",
             victim_prefix=victim_prefix(self.directory.label),
@@ -827,6 +924,15 @@ class InjectionRun:
             probes_dir=self.directory.probes,
             victim_artifact=self.directory.run / "victim.jsonl",
         )
+
+        if any(e.type.startswith("S-") for e in self.plan.episodes):
+            channel.observe = self._observe
+        return channel
+
+    def _observe(self, record: VllmScrapeRecord) -> None:
+        self._recent.append(record)
+        if self._predicate is not None:
+            self._predicate.observe(record)
 
     def _poll_loop(self) -> None:
         """Read the hook and scrape once a second. A poll that fails is
@@ -894,9 +1000,16 @@ class InjectionRun:
             sys.executable, "-m", "examples.qualification.victim",
             "--probes", str(self.directory.probes), "--", *arguments,
         ]  # fmt: skip
+        environment = _environment()
+        if self.collector is not None:
+            for name in (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            ):
+                environment.pop(name, None)
         log = (self.directory.probes / "victim.log").open("wb")
         return subprocess.Popen(
-            command, env=_environment(), stdout=log, stderr=subprocess.STDOUT
+            command, env=environment, stdout=log, stderr=subprocess.STDOUT
         )
 
     @property
@@ -1119,6 +1232,7 @@ def _exited(
 def _action_onset(actions: Actions, started: int) -> int:
     for value in (
         actions.first_stop_confirmed_ns,
+        actions.transfer_started_ns,
         actions.first_send_ns,
         actions.stop_requested_ns,
     ):

@@ -181,6 +181,9 @@ def _handler(collector: FakeCollector) -> type[BaseHTTPRequestHandler]:
                         return
                     body = inflated
                 status, rejected = collector.receive(body, media)
+            except ConnectionAbortedError:
+                self.close_connection = True
+                return
             except (ValueError, zlib.error, ProtobufDecodeError):
                 self._answer(400)
                 return

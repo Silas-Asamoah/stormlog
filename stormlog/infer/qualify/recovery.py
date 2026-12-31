@@ -176,6 +176,7 @@ class Actions:
     pulses: Sequence[tuple[int, int]] = ()  # (stopped confirmed, continued)
     slot_ns: tuple[int, int] | None = None
     peer_wait_extended: bool | None = None
+    transfer_started_ns: int | None = None
 
 
 # ------------------------------------------------------------------ series
@@ -878,6 +879,12 @@ MECHANISMS: dict[str, Mechanism] = {
     "P": Mechanism(_FIRST_STOP, _stall_recovery, "action_end", "cadence_hold_ns"),
     "W1": Mechanism(_FIRST_SEND, _load_recovery),
     "F5": Mechanism(_FIRST_STOP, _stall_recovery, "action_end", "cadence_hold_ns"),
+    "F6": Mechanism(
+        _action_onset("transfer_started_ns", "peer_copy_start"),
+        _stall_recovery,
+        hold="cadence_hold_ns",
+        spans_action=True,
+    ),
     "R0": Mechanism(_FIRST_STOP, _stall_recovery, "action_end", "cadence_hold_ns"),
 }
 
@@ -1176,6 +1183,8 @@ _REALIZATION: dict[str, Callable[[Context, Timing], list[Check]]] = {
     "P": _declared_empty,
     "N": _declared_empty,
     "F5": _peer_waited,
+    # The Nsight export is available only after the server run finishes.
+    "F6": lambda context, timing: [_absent("both_ranks_slowed")],
     "R0": _stopped,
 }
 

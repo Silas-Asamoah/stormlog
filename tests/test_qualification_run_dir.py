@@ -68,6 +68,15 @@ def test_outcomes_follow_213s_rule() -> None:
     assert outcome(_request(ttft=300, e2e=None), slo) == "violation"  # type: ignore[arg-type]
 
 
+def test_slo_only_applies_configured_client_limits() -> None:
+    record = _request(ttft=300, e2e=900)
+    assert outcome(record, Slo(e2e_ms=900)) == "met"
+    assert outcome(record, Slo(ttft_ms=200)) == "violation"
+    record["intended_at_ns"] = 0
+    record["started_at_ns"] = 50
+    assert count_outcomes([record], 0, 10, Slo(e2e_ms=800)).violations == 1
+
+
 def test_outcomes_are_counted_by_arrival() -> None:
     slo = Slo(ttft_ms=200)
     records = [

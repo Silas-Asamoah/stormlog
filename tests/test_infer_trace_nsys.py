@@ -24,7 +24,11 @@ from stormlog.infer.trace_import import (
     trace_attachment_id,
 )
 from stormlog.infer.trace_kineto import link_gpu_event
-from stormlog.infer.trace_nsys import load_nsys_sqlite, split_global_id
+from stormlog.infer.trace_nsys import (
+    load_nsys_kernels,
+    load_nsys_sqlite,
+    split_global_id,
+)
 
 SESSION_NS = 1_790_000_000_000_000_000
 
@@ -124,6 +128,25 @@ def _export(path: Path) -> Path:
 
 def test_global_ids_split_into_pid_and_tid() -> None:
     assert split_global_id(_gid(1825, 1830)) == (1825, 1830)
+
+
+def test_filtered_kernels_match_full_import(tmp_path: Path) -> None:
+    path = _export(tmp_path / "trace#1.sqlite")
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("insert into StringIds values (6, 'nccl_AllReduce')")
+        db.execute(
+            "update CUPTI_ACTIVITY_KIND_KERNEL set shortName=6 where start < 3000"
+        )
+        db.commit()
+    full = load_nsys_sqlite(path)
+    epoch, events = load_nsys_kernels(path, name_contains="NCCL")
+    assert epoch == full.base_ns == SESSION_NS
+    assert {e.pid for e in events} == {100, 200}
+    assert events == [e for e in full.gpu_events if "nccl" in e.name]
+    assert load_nsys_kernels(path, name_contains="%") == (epoch, [])
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("drop table CUPTI_ACTIVITY_KIND_KERNEL")
+    assert load_nsys_kernels(path, name_contains="nccl") == (epoch, [])
 
 
 def test_reads_gpu_work_launches_ranges_and_per_process_gpu_uuids(

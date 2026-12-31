@@ -473,6 +473,20 @@ def _queue_trigger(**overrides: object) -> TriggerSpec:
     return TriggerSpec(**values)  # type: ignore[arg-type]
 
 
+def test_one_tick_signal_requires_a_distinct_start_scrape() -> None:
+    signal = _queue_trigger(
+        kind=KIND_SIGNAL,
+        sustain=Sustain.with_defaults(window=1, hold=2, clear=None, tick=1),
+        predicate=SignalExceeds(QUEUE_SATURATION),
+    )
+    engine = TriggerEngine([signal], tick_seconds=1)
+    history = _entries([_waiting(100), _waiting(100)])
+    (first,) = engine.tick(history[0][0].done_mono_ns, history[:1])
+    assert first.evaluation.classification == DATA_GAP
+    (second,) = engine.tick(history[1][0].done_mono_ns, history)
+    assert second.evaluation.classification == VIOLATING
+
+
 def test_spec_validation() -> None:
     with pytest.raises(ValueError, match="only record"):
         TriggerSpec(
